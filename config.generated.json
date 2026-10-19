@@ -1,0 +1,28 @@
+{
+	"APP_SLUG": "ENC[AES256_GCM,data:Syb41RApW0FG,iv:u5dTtiMPas1sRD84nxwHmNpRqAbPwwz888F2U+LEr5E=,tag:sU5AE28GB3fcTBh5dYju1g==,type:str]",
+	"DEPLOY_ENV": "ENC[AES256_GCM,data:o9DD,iv:WcSG5dolSy0C27j+gzEVz9lagDsOvFipULwMGAMCDf8=,tag:dju+1CsYpXe5/U9W3LDvrw==,type:str]",
+	"PLATFORM_REGION": "",
+	"RUNTIME_ADAPTER_CODE": "ENC[AES256_GCM,data:vDskGFGAP2KmEA==,iv:pz8zEq3mZh7q3w8s2nhBSWnvWa+6zINpRS39HD40OXc=,tag:6jc91wKWLEJcLFI4EKLEEQ==,type:str]",
+	"STACK": "ENC[AES256_GCM,data:b/ETx9kO7ZJ1hpDbhA==,iv:q6yt59yFWyy6MZDtEoVQGPgsxImG5xgz2DyC7iRQ2pQ=,tag:O/X/u7jnOPzUPjabnCinKQ==,type:str]",
+	"LOCAL_DOMAIN": "ENC[AES256_GCM,data:RN30SmOfypWzD+Ly,iv:GRPvA3xJZHWCImDJ0ILVzY1XRn1/x3izO0XLXj0h6lg=,tag:n+pOWPFd2TktH8WIfjwGyw==,type:str]",
+	"APP_HOST": "ENC[AES256_GCM,data:bB2dXhjOSHTHtgCLTlhv8Of0IIEaT9JLwy8=,iv:BRFBcdO+LD4knU9fv3OsyvS9RpTG5wN9t/zgEuN1hmw=,tag:p0RAlxyvrSQlXyEf1Oi6lQ==,type:str]",
+	"URI_SCHEME": "ENC[AES256_GCM,data:i7piVjs=,iv:CCJ/gILYpV/UEX6UbFqFWN/B/srKHiS84h+EenSvzlg=,tag:wJ3rvRmYGESdwg0SXx5GJA==,type:str]",
+	"WP_SITE_URL": "ENC[AES256_GCM,data:vbQ2dpbWHJ9FkuMyv1gx2KK6mqe2yvlQThJz1XMSCqXH,iv:K7NZRBkCu4rT1J3N2955UQl3IXWgAJQY7NxjMox9A7Q=,tag:2a0yjSBdKiPspkhY/d0cBw==,type:str]",
+	"OWNER_ALIAS": "ENC[AES256_GCM,data:sauG+fz/HUb6JozS+g==,iv:Yxfc988bcQ6x4AFKHWvChPLWvaHm2QRdZs1iL4C7OzU=,tag:v1v38MpCrm0/qwxisjFIWg==,type:str]",
+	"MANAGED_BY": "ENC[AES256_GCM,data:UEc7w5W/Ag==,iv:lY5uazFZSi+Hb9YL48TIww13kqRUqmWu0C4UNKoiKwc=,tag:YhwmXrZrNZsGm83hgJDq1g==,type:str]",
+	"LIFECYCLE": "ENC[AES256_GCM,data:xv79vI6KuToPWg==,iv:g16byjup315aAa2mV9bdgxY4NNyvwyVV0OIppB15ItA=,tag:7fSpUf1NPaLhxDtSKvHfzQ==,type:str]",
+	"DATA_CLASS": "ENC[AES256_GCM,data:vD0DCik7MdgIw2eL,iv:CHZfN/tBIRk7WiD6bmSijajURMO8dz7AYiHDSWd3Y48=,tag:F0rTXW30VM4xfvADRFFmSg==,type:str]",
+	"DATA_LIFECYCLE": "ENC[AES256_GCM,data:lhollNqGElV3hA==,iv:F55xdEu3cV0nnJmEjwmTPbMjtD8645uepBXwR/80+pE=,tag:uiDupvx0yVtc6pl33fu2jQ==,type:str]",
+	"sops": {
+		"age": [
+			{
+				"enc": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBGbWt3SElSNm9RbVU4WWMy\nRHBReG1VWGlqWFYzM0k3dWhiL2wyMUJ0NW13CjBScGNGY0dqUXFGait5TEV5M1RE\ndVJaQ3BNbFdqMVJxRGdlM3Y5QXc1MWsKLS0tIDNhNHJ3MkhyRXI4UlVsUnFRc1Vx\nM0JxMTlSVXhyTm5rbm1VZDlEUHdXSmcKWOGgtKQNY38yXqxDOeYk5oCRPtEKLNJP\n9KDy9cKrZWhoq+CBE1TPKsubOqynMvcyj00Fq9OSL9otyJco5BaYGQ==\n-----END AGE ENCRYPTED FILE-----\n",
+				"recipient": "age1zxddpnaexu6uu7tcj9k7rtwkvhfx7en8vsnyax4udmw0v8gxzypqxy309e"
+			}
+		],
+		"lastmodified": "2026-10-19T12:40:13Z",
+		"mac": "ENC[AES256_GCM,data:YNcXV6D8eSNBwnnq4y7P/zWzESwne6CnDVZu2V5Ok+3azPVYqknZ/giJuLUfhuxn4PN7vvyLCwWwGCUoRijYEQ4Lk+MEl+jA7LAaHVSTIRhuN+Go6V17JmYHGKP6exBRcmS4brCUpaN7Vqmeu+u3w/Pfs9Nq5S08p7u8lCr4BP0=,iv:4gphHa7gDObM6Vw5vEdUuJwZnmHJN8pyR8DqF8FOb2k=,tag:3yVNBpMDZZNLq+u6CFgMYQ==,type:str]",
+		"unencrypted_suffix": "_unencrypted",
+		"version": "3.13.3"
+	}
+}
