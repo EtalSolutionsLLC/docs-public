@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The deploy step for the cloudflare adapter, sourced by pm-setup, for a project that is a
+# Cloudflare Worker and nothing else, such as RUNTIME_ADAPTER_CODE=task-cloudflare. pm-setup runs
+# only the scripts named after a project's runtime and adapter, and none exist for "task" (or
+# "worker"), nor a pm-provision-cloudflare or pm-setup-cloudflare, so no provisioning, container
+# build or other cloud runs: only this, which deploys the worker. pm-setup refreshes deploy/<env> from the repository root
+# before it and records the sync after it, so one pm-setup run does everything.
+#
+# The worker and its settings are pm-deploy-worker-cloudflare's: UNSUBSCRIBE_WORKER_ENDPOINT,
+# CLOUDFLARE_API_TOKEN, DATABASE_URL or DB_URL, and the worker file (default cloudflare-worker.js).
+
+log INFO "pm-deploy-cloudflare: deploying the Cloudflare Worker"
+
+bash "${PORTMASON_SHARE:?PORTMASON_SHARE required}/pm-deploy-worker-cloudflare" "$@" \
+    || die "pm-deploy-cloudflare: Cloudflare Worker deploy failed" 2
+
+log INFO "pm-deploy-cloudflare: done"

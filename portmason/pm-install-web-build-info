@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+export PORTMASON_SHARE
+
+# shellcheck source=/dev/null
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+# The installer pm_web_setup runs on every pm-setup (pm-helpers-web), for one site by hand.
+# shellcheck source=/dev/null
+. "${PORTMASON_SHARE}/pm-helpers-web"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  pm-install-web-build-info [--site-dir PATH] [--entry-file PATH]...
+                            [--asset-prefix /assets] [--skip-materialize]
+
+Installs the canonical Portmason Build Identity browser capability (the
+"Portmason commands" palette), adds its stylesheet, metadata and module tags to
+the site's pages, and materializes build-info.json from the standard Portmason
+version contract. pm-setup does the same on every run (pm_web_setup). Without
+--entry-file: site.template.html, else every page with a <head> and a <body>.
+USAGE
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+if [[ -n "${2:-}" && "$1" == --site-dir && ! -d "$2" ]]; then
+  die "Site directory does not exist: $2" 2
+fi
+pm_web_install_build_identity "$@"

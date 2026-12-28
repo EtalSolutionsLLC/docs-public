@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+# The deploy step for the AWS adapter (ADAPTER_CODE=aws), run by pm-setup after pm-provision-aws. So
+# far it deploys the scheduled tasks: every SCHEDULE_<NAME> of the Compose scheduler becomes an
+# EventBridge Scheduler schedule (in the schedules stack) that publishes { kind: "scheduled", task }
+# to the task queue, the same message as every other platform. Schedules removed from Compose are
+# removed from AWS with the stack. It records the worker's queue settings (PM_QUEUE_PROVIDER=sqs,
+# PM_QUEUE_URL, PM_QUEUE_REGION, PM_QUEUE_LEASE_SECONDS) for the runtime deployment to inject.
+# Running the containers on AWS comes later.
+
+pm_record_queue_env() {
+    ensure_queue_vars
+}
+
+pm_deploy_runtime_platform() {
+    have jq || die "Missing required command: jq" 2
+    pm_platform_defaults
+    pm_compose_load_model
+
+    local worker
+    pm_compose_queue_worker_service worker
+    if [[ -z "$worker" ]]; then
+        log INFO "AWS scheduled-task deployment skipped; no Compose worker consumes a queue" "stack=${STACK:-}"
+        return 0
+    fi
+    if [[ -z "${AWS_QUEUE_ARN:-}" || -z "${AWS_SCHEDULER_ROLE_ARN:-}" || -z "${AWS_QUEUE_URL:-}" ]]; then
+        local outputs
+        pm_stack_outputs outputs "$AWS_PLATFORM_STACK"
+        AWS_QUEUE_URL="$(jq -r '.QueueUrl // empty' <<<"$outputs")"
+        AWS_QUEUE_ARN="$(jq -r '.QueueArn // empty' <<<"$outputs")"
+        AWS_SCHEDULER_ROLE_ARN="$(jq -r '.SchedulerRoleArn // empty' <<<"$outputs")"
+        AWS_SCHEDULE_GROUP="$(jq -r '.ScheduleGroupName // empty' <<<"$outputs")"
+        [[ -n "$AWS_QUEUE_ARN" && -n "$AWS_SCHEDULER_ROLE_ARN" ]] \
+            || die "AWS platform stack $AWS_PLATFORM_STACK has no task queue; run the provision step first" 2
+    fi
+
+    local work_dir template count
+    work_dir="${SCRIPT_DIR:-$PWD}/.portmason/aws"
+    mkdir --parents -- "$work_dir"
+    template="${work_dir}/schedules.json"
+    pm_schedules_template "$AWS_QUEUE_ARN" "$AWS_SCHEDULER_ROLE_ARN" "$AWS_SCHEDULE_GROUP" > "$template"
+    count="$(jq '.Resources | length' "$template")"
+
+    log INFO "starting AWS scheduled-task deployment" \
+        "stack=$AWS_SCHEDULES_STACK" "region=$AWS_REGION" "schedules=$count" "queue=$AWS_QUEUE_ARN"
+    if ((count == 0)); then
+        # CloudFormation needs a resource; with no schedules left the stack is removed instead.
+        if pm_cloud_cli cloudformation describe-stacks --stack-name "$AWS_SCHEDULES_STACK" >/dev/null 2>&1; then
+            pm_cloud_cli cloudformation delete-stack --stack-name "$AWS_SCHEDULES_STACK"
+            pm_cloud_cli cloudformation wait stack-delete-complete --stack-name "$AWS_SCHEDULES_STACK"
+            log INFO "AWS schedules removed; Compose has none" "stack=$AWS_SCHEDULES_STACK"
+        fi
+    else
+        pm_cloud_cli cloudformation validate-template --template-body "file://${template}" >/dev/null
+        pm_deploy_stack "$AWS_SCHEDULES_STACK" "$template"
+    fi
+    pm_record_queue_env
+
+    log INFO "AWS scheduled-task deployment complete" \
+        "schedules=$count" "queue_provider=$PM_QUEUE_PROVIDER" "queue_url=$PM_QUEUE_URL"
+}
+
+main() {
+    pm_deploy_runtime_platform "$@"
+}
+
+main "$@"

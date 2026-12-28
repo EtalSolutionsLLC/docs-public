@@ -1,0 +1,632 @@
+#!/usr/bin/env bash
+
+# Shared helpers for web-facing Portmason runtimes.
+#
+# This file is not selected directly by RUNTIME_CODE.
+# Runtime-specific helper libraries such as:
+#
+#   pm-helpers-node
+#   pm-helpers-static
+#
+# source it explicitly.
+
+
+pm_web_site_root() {
+    printf '%s\n' \
+        "${SITE_ROOT:-${SITE_DIR:-${PROJECT_ROOT:-$PWD}/public}}"
+}
+
+
+pm_web_content_root() {
+    printf '%s\n' \
+        "${PROJECT_ROOT:-$PWD}/content"
+}
+
+
+
+pm_web_install_consent_assets() {
+    local site_root
+    local relative
+    local source
+    local target
+
+    site_root="$(
+        pm_web_site_root
+    )"
+
+    for relative in \
+        "assets/css/pm-web-analytics.css" \
+        "assets/js/pm-web-analytics.js" \
+		"assets/icons/cookie-preferences.png"
+    do
+        source="${PORTMASON_SHARE}/web/base/${relative}"
+        target="${site_root}/${relative}"
+
+        [[ -r "$source" ]] || {
+            die \
+                "Portmason web consent asset is unavailable: $source" \
+                2
+
+            return 2
+        }
+
+        if [[ ! -r "$target" ]] \
+            || ! cmp -s \
+                -- \
+                "$source" \
+                "$target"
+        then
+            install \
+                -D \
+                -m 0644 \
+                -- \
+                "$source" \
+                "$target"
+
+            log INFO \
+                "web consent asset synchronized" \
+                "target=$target"
+        fi
+    done
+}
+
+# Portmason Build Identity: the hidden "Portmason commands" palette (Ctrl+Alt+M, or Command+Option+M
+# on a Mac) and its "Display build info" dialog (web/pm-build-info.js; see web/README.md), in every
+# site with a web page. Each run copies the canonical assets, keeps their tags in the site's pages
+# and writes build-info.json for this build (pm-version build materialize). The pages: the site's
+# site.template.html when it has one (its other pages are generated from it), else every page with
+# a <head> and a <body> (not in partials/, assets/ and the like). A directory without an index.html
+# or site.template.html is not a site, and is left alone.
+#
+#   pm_web_install_build_identity [--site-dir PATH] [--entry-file PATH]... [--asset-prefix /assets]
+#                                 [--skip-materialize]
+pm_web_build_identity_pages() {
+    local site_root="${1:?site root required}"
+
+    [[ -d "$site_root" ]] || return 0
+    # A site has a front page; a project without public/ resolves its site root to the project
+    # itself, whose stray HTML (docs, captures) is not a site.
+    [[ -f "$site_root/index.html" || -f "$site_root/site.template.html" ]] || return 0
+
+    if [[ -f "$site_root/site.template.html" ]]; then
+        printf '%s\n' "$site_root/site.template.html"
+        return 0
+    fi
+
+    python3 - "$site_root" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+skipped = {"partials", "assets", "node_modules", "deploy", "capture", "logs", "tests", "coverage", "portmason"}
+for page in sorted(root.rglob("*.html")):
+    if any(part in skipped for part in page.relative_to(root).parts[:-1]):
+        continue
+    text = page.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"</head\s*>", text, re.I) and re.search(r"</body\s*>", text, re.I):
+        print(page)
+PY
+}
+
+# Adds the stylesheet, metadata and module tags to each page, or brings existing ones up to date.
+pm_web_add_build_identity_tags() {
+    local asset_prefix="${1:?asset prefix required}"
+    shift
+
+    python3 - "$asset_prefix" "$@" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+prefix = sys.argv[1]
+tags = [
+    (re.compile(r'<link\b[^>]*data-pm-build-info-stylesheet[^>]*>', re.I),
+     f'<link data-pm-build-info-stylesheet="" href="{prefix}/pm-build-info.css" rel="stylesheet"/>', "head"),
+    (re.compile(r'<meta\b[^>]*data-pm-build-info-meta=["\']build["\'][^>]*>', re.I),
+     '<meta content="/build-info.json" data-pm-build-info-meta="build" name="etal-site-build-info"/>', "head"),
+    (re.compile(r'<meta\b[^>]*data-pm-build-info-meta=["\']deploy["\'][^>]*>', re.I),
+     '<meta content="/deploy-info.json" data-pm-build-info-meta="deploy" name="etal-site-deploy-info"/>', "head"),
+    (re.compile(r'<script\b[^>]*data-pm-build-info-script[^>]*>\s*</script>', re.I),
+     f'<script data-pm-build-info-script="" src="{prefix}/pm-build-info.js" type="module"></script>', "body"),
+]
+closing = {"head": re.compile(r"</head\s*>", re.I), "body": re.compile(r"</body\s*>", re.I)}
+
+for name in sys.argv[2:]:
+    path = Path(name)
+    original = text = path.read_text(encoding="utf-8")
+    for pattern, tag, place in tags:
+        if pattern.search(text):
+            text = pattern.sub(lambda _: tag, text, count=1)
+            continue
+        match = closing[place].search(text)
+        if not match:
+            raise SystemExit(f"Build Identity could not find </{place}> in {path}")
+        text = text[:match.start()] + tag + "\n" + text[match.start():]
+    if text != original:
+        path.write_text(text, encoding="utf-8")
+PY
+}
+
+pm_web_install_build_identity() {
+    local site_dir=""
+    local asset_prefix="/assets"
+    local materialize=1
+    local version_command=""
+    local version_root=""
+    local relative=""
+    local source=""
+    local target=""
+    local -a pages=()
+
+    while (($#)); do
+        case "$1" in
+            --site-dir) site_dir="${2:?--site-dir requires a value}"; shift 2 ;;
+            --entry-file) pages+=("${2:?--entry-file requires a value}"); shift 2 ;;
+            --asset-prefix) asset_prefix="${2:?--asset-prefix requires a value}"; shift 2 ;;
+            --skip-materialize) materialize=0; shift ;;
+            *) die "Unknown Build Identity argument: $1" 2; return 2 ;;
+        esac
+    done
+
+    [[ -n "$site_dir" ]] || site_dir="$(pm_web_site_root)"
+    [[ -d "$site_dir" ]] || {
+        log INFO "Build Identity skipped: no site directory" "site_root=$site_dir"
+        return 0
+    }
+    site_dir="$(cd -- "$site_dir" && pwd -P)"
+
+    if ((${#pages[@]} == 0)); then
+        mapfile -t pages < <(pm_web_build_identity_pages "$site_dir")
+    fi
+    if ((${#pages[@]} == 0)); then
+        log INFO "Build Identity skipped: the site has no page to add it to" "site_root=$site_dir"
+        return 0
+    fi
+
+    asset_prefix="/${asset_prefix#/}"
+    asset_prefix="${asset_prefix%/}"
+    for relative in pm-build-info.js pm-build-info.css; do
+        source="${PORTMASON_SHARE}/web/${relative}"
+        target="${site_dir}/${asset_prefix#/}/${relative}"
+        [[ -r "$source" ]] || { die "Portmason Build Identity asset is unavailable: $source" 2; return 2; }
+        if [[ ! -r "$target" ]] || ! cmp -s -- "$source" "$target"; then
+            install -D -m 0644 -- "$source" "$target"
+            log INFO "Build Identity asset synchronized" "target=$target"
+        fi
+    done
+
+    pm_web_add_build_identity_tags "$asset_prefix" "${pages[@]}" || {
+        die "Build Identity could not update the site's pages" 2
+        return 2
+    }
+    log INFO "Build Identity enabled" "pages=${#pages[@]}" "site_root=$site_dir"
+
+    ((materialize)) || return 0
+    version_command="$(command -v pm-version || true)"
+    [[ -n "$version_command" ]] || version_command="${PORTMASON_SHARE}/pm-version"
+    if [[ ! -x "$version_command" ]]; then
+        log WARN "pm-version is unavailable; Build Identity shows no version details"
+        return 0
+    fi
+    version_root="${PM_VERSION_ROOT:-${PROJECT_ROOT:-}}"
+    [[ -n "$version_root" ]] || version_root="$(git -C "$site_dir" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -z "$version_root" || ! -d "$version_root" ]]; then
+        log WARN "project version root is unavailable; Build Identity shows no version details"
+        return 0
+    fi
+    if PM_VERSION_ROOT="$version_root" "$version_command" build materialize --site-dir "$site_dir" >/dev/null; then
+        log INFO "Build Identity metadata materialized" "path=$site_dir/build-info.json"
+    else
+        log WARN "Build Identity metadata could not be materialized; the palette stays enabled"
+    fi
+}
+
+pm_web_validate_locale_catalogs() {
+    local content_root
+    local baseline_locale
+
+    content_root="$(
+        pm_web_content_root
+    )"
+
+    baseline_locale="${DEFAULT_LOCALE:-en-US}"
+
+
+    if [[ ! -f "${content_root}/locales.json" ]] \
+        || [[ ! -d "${content_root}/${baseline_locale}" ]]
+    then
+        log INFO \
+            "locale catalog structural validation skipped" \
+            "content_root=$content_root" \
+            "baseline_locale=$baseline_locale"
+
+        return 0
+    fi
+
+
+    python3 - \
+        "$content_root" \
+        "$baseline_locale" <<'PY'
+from pathlib import Path
+
+import json
+import re
+import sys
+
+
+content_root = Path(
+    sys.argv[1]
+).resolve()
+
+baseline_locale = sys.argv[2]
+
+
+placeholder_re = re.compile(
+    r"\{\{[^{}]+\}\}"
+    r"|"
+    r"\{[A-Za-z0-9_]+\}"
+)
+
+html_tag_re = re.compile(
+    r"</?[^>]+>"
+)
+
+
+def load_catalog(locale):
+    catalog = {}
+
+    directory = (
+        content_root
+        / locale
+    )
+
+    for path in sorted(
+        directory.glob("*.json")
+    ):
+        catalog[path.stem] = json.loads(
+            path.read_text(
+                encoding="utf-8"
+            )
+        )
+
+    if not catalog:
+        raise SystemExit(
+            f"No locale catalog files found in {directory}"
+        )
+
+    return catalog
+
+
+def leaf_values(
+    value,
+    prefix="",
+):
+    leaves = {}
+
+    if isinstance(
+        value,
+        dict,
+    ):
+        for key, child in value.items():
+            path = (
+                f"{prefix}.{key}"
+                if prefix
+                else key
+            )
+
+            leaves.update(
+                leaf_values(
+                    child,
+                    path,
+                )
+            )
+
+    elif isinstance(
+        value,
+        list,
+    ):
+        for index, child in enumerate(
+            value
+        ):
+            leaves.update(
+                leaf_values(
+                    child,
+                    f"{prefix}[{index}]",
+                )
+            )
+
+    else:
+        leaves[prefix] = value
+
+    return leaves
+
+
+def validate_catalog(
+    locale,
+    catalog,
+    baseline,
+):
+    expected = leaf_values(
+        baseline
+    )
+
+    actual = leaf_values(
+        catalog
+    )
+
+
+    if set(actual) != set(expected):
+        missing = sorted(
+            set(expected)
+            - set(actual)
+        )
+
+        extra = sorted(
+            set(actual)
+            - set(expected)
+        )
+
+        raise SystemExit(
+            f"{locale} structural mismatch; "
+            f"missing={missing}, "
+            f"extra={extra}"
+        )
+
+
+    for key, source_value in expected.items():
+        localized_value = actual[key]
+
+        if isinstance(
+            source_value,
+            str,
+        ):
+            if not isinstance(
+                localized_value,
+                str,
+            ):
+                raise SystemExit(
+                    f"{locale} non-string value at {key}"
+                )
+
+            if (
+                localized_value
+                and not localized_value.strip()
+            ):
+                raise SystemExit(
+                    f"{locale} whitespace-only value at {key}"
+                )
+
+            if sorted(
+                placeholder_re.findall(
+                    localized_value
+                )
+            ) != sorted(
+                placeholder_re.findall(
+                    source_value
+                )
+            ):
+                raise SystemExit(
+                    f"{locale} placeholder mismatch at {key}"
+                )
+
+            if (
+                html_tag_re.findall(
+                    localized_value
+                )
+                !=
+                html_tag_re.findall(
+                    source_value
+                )
+            ):
+                raise SystemExit(
+                    f"{locale} HTML tag mismatch at {key}"
+                )
+
+
+locale_definitions = json.loads(
+    (
+        content_root
+        / "locales.json"
+    ).read_text(
+        encoding="utf-8"
+    )
+)
+
+baseline = load_catalog(
+    baseline_locale
+)
+
+
+for definition in locale_definitions:
+    locale = definition["locale"]
+
+    validate_catalog(
+        locale,
+        load_catalog(locale),
+        baseline,
+    )
+
+    print(
+        f"Validated locale catalog structure: {locale}"
+    )
+PY
+}
+
+
+
+
+pm_web_process_site_partials() {
+    local site_root
+    local processor
+
+    site_root="$(
+        pm_web_site_root
+    )"
+
+    processor="${PORTMASON_SHARE}/pm-process-site-partials"
+
+
+    if [[ ! -d "$site_root" ]]; then
+        log INFO \
+            "site partial processing skipped" \
+            "site_root=$site_root"
+
+        return 0
+    fi
+
+
+    [[ -x "$processor" ]] || {
+        die \
+            "pm-process-site-partials is unavailable: $processor" \
+            2
+
+        return 2
+    }
+
+
+    log INFO \
+        "processing site partials and environment tokens" \
+        "site_root=$site_root"
+
+
+    (
+        cd -- "$site_root"
+
+        "$processor"
+    )
+}
+
+
+pm_web_prepare_collections() {
+    local site_root
+    local collections_root
+    local runtime_source
+    local runtime_target
+    local indexer
+
+    site_root="$(
+        pm_web_site_root
+    )"
+
+    collections_root="${site_root}/collections"
+
+    runtime_source="${PORTMASON_SHARE}/web/pm-collections.js"
+
+    indexer="${PORTMASON_SHARE}/pm-index-publication-collections"
+
+
+    if [[ ! -d "$collections_root" ]]; then
+        log INFO \
+            "collection preparation skipped" \
+            "reason=no-collections" \
+            "site_root=$site_root"
+
+        return 0
+    fi
+
+
+    [[ -x "$indexer" ]] || {
+        die \
+            "Portmason publication collection indexer is unavailable: $indexer" \
+            2
+
+        return 2
+    }
+
+
+    [[ -r "$runtime_source" ]] || {
+        die \
+            "Portmason browser collection runtime is unavailable: $runtime_source" \
+            2
+
+        return 2
+    }
+
+
+    #
+    # Collections use collections/_system/pm-collections.js unless the project names another
+    # location in PM_COLLECTION_RUNTIME_TARGET (relative to the site root).
+    #
+
+    if [[ -n "${PM_COLLECTION_RUNTIME_TARGET:-}" ]]; then
+
+        runtime_target="${site_root}/${PM_COLLECTION_RUNTIME_TARGET#/}"
+
+    else
+
+        runtime_target="${collections_root}/_system/pm-collections.js"
+
+    fi
+
+
+    mkdir -p -- \
+        "$(dirname -- "$runtime_target")"
+
+
+    if [[ ! -r "$runtime_target" ]] \
+        || ! cmp -s \
+            -- \
+            "$runtime_source" \
+            "$runtime_target"
+    then
+        install \
+            -m 0644 \
+            -- \
+            "$runtime_source" \
+            "$runtime_target"
+
+        log INFO \
+            "collection browser runtime synchronized" \
+            "target=$runtime_target"
+    fi
+
+
+    log INFO \
+        "indexing publication collections" \
+        "site_root=$site_root"
+
+
+    "$indexer" \
+        --site-dir \
+        "$site_root"
+}
+
+pm_static_official_build_requested() {
+    case "${PM_OFFICIAL_BUILD:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 0
+            ;;
+    esac
+
+    [[ "${GITHUB_ACTIONS:-}" == "true" ]]
+}
+
+pm_finalize_static_build_metadata() {
+    local version_command=""
+
+    pm_static_official_build_requested || {
+        log DEBUG "pm-deploy-static: official build finalization skipped"
+        return 0
+    }
+
+    version_command="$(command -v pm-version || true)"
+    [[ -n "$version_command" ]] || version_command="${PORTMASON_SHARE}/pm-version"
+    [[ -x "$version_command" ]] \
+        || die "pm-version is required to finalize static build metadata" 2
+
+    log INFO "pm-deploy-static: finalizing official build metadata" \
+        "site_dir=$SITE_DIR"
+    PM_VERSION_ROOT="${PROJECT_ROOT}" \
+        "$version_command" build finalize --site-dir "$SITE_DIR" >/dev/null
+}
+
+
+pm_web_setup() {
+    pm_web_validate_locale_catalogs
+    pm_web_install_consent_assets
+    pm_web_install_build_identity
+    pm_web_process_site_partials
+    pm_web_prepare_collections
+	pm_finalize_static_build_metadata
+}

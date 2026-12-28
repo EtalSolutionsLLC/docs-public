@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Starts a new project from the current one: copies everything into NEW_FOLDER (which must be new or
+# empty), except that the copy gets no identity of the current project's. PROJECT_ID and
+# DEPLOYMENT_ID are removed from every copied .env (at the root and in deploy/<env>, encrypted or
+# not); .git (the new project gets a repository of its own), .env.generated and
+# config.generated.json (pm-setup regenerates them from .env) and .project_uuid aren't copied; a new
+# .project_timestamp is written. The new project gets its own
+# identifiers the first time Portmason runs in it (pm-setup). The current project is only read,
+# never initialized or re-written.
+#
+#   pm-clone-project NEW_FOLDER
+set -euo pipefail
+
+: "${PORTMASON_SHARE:="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)"}"
+# Definitions only: the current project is the source and must not be initialized or re-written.
+. "${PORTMASON_SHARE}/pm-helpers" --minimal
+
+if [[ "$#" -ne 1 || "$1" == -* ]]; then
+    echo "Usage: $0 NEW_FOLDER" >&2
+    exit 2
+fi
+
+source_dir="$(pwd -P)"
+target="$(realpath -m -- "$1")"
+
+[[ "$target" != "$source_dir" ]] || die "The new folder must differ from the current project: $target" 2
+case "$target/" in
+    "$source_dir"/*) die "The new folder can't be inside the current project: $target" 2 ;;
+esac
+if [[ -e "$target" && -n "$(ls -A -- "$target" 2>/dev/null)" ]]; then
+    die "The new folder already has files in it; choose a new or empty folder: $target" 2
+fi
+
+IDENTITY_KEYS=(PROJECT_ID DEPLOYMENT_ID)
+
+# Removes the identity keys from one copied .env: through sops when it's encrypted (the file stays
+# encrypted), as plain text otherwise.
+pm_clone_strip_identity() {
+    local file="${1:?file required}" key
+    if grep -q 'sops_version' "$file" 2>/dev/null; then
+        for key in "${IDENTITY_KEYS[@]}"; do
+            sops unset --input-type dotenv --output-type dotenv --idempotent "$file" "[\"${key}\"]" \
+                || die "Could not remove $key from $file" 2
+        done
+    else
+        sed -i -E '/^(export[[:space:]]+)?(PROJECT_ID|DEPLOYMENT_ID)=/d' "$file"
+    fi
+}
+
+log INFO "Cloning project" "source=$source_dir" "target=$target"
+mkdir -p -- "$target"
+rsync -a \
+    --exclude='/.git/' \
+    --exclude='/.project_uuid' \
+    --exclude='/.project_timestamp' \
+    --exclude='.env.generated' \
+    --exclude='config.generated.json' \
+    ./ "$target/"
+
+while IFS= read -r -d '' file; do
+    pm_clone_strip_identity "$file"
+    log INFO "Removed the source project's identifiers" "file=${file#"$target"/}"
+done < <(find "$target" -path "$target/.git" -prune -o -path '*/node_modules' -prune -o -type f \
+    -name '.env' -print0)
+
+write_project_timestamp "$target"
+log INFO "Project cloned" "target=$target" "next=run pm-setup in the new folder to give it its own PROJECT_ID and DEPLOYMENT_ID"

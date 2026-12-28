@@ -1,0 +1,225 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.45.15.27210",
+      "templateHash": "14952150875515381593"
+    }
+  },
+  "parameters": {
+    "containerEnvironmentId": {
+      "type": "string"
+    },
+    "identityId": {
+      "type": "string"
+    },
+    "acrLoginServer": {
+      "type": "string"
+    },
+    "servicesConfig": {
+      "type": "secureObject"
+    },
+    "jobReplicaTimeout": {
+      "type": "int",
+      "defaultValue": 1800
+    },
+    "jobReplicaRetryLimit": {
+      "type": "int",
+      "defaultValue": 1
+    },
+    "jobParallelism": {
+      "type": "int",
+      "defaultValue": 1
+    },
+    "jobCompletionCount": {
+      "type": "int",
+      "defaultValue": 1
+    },
+    "schedulesConfig": {
+      "type": "object",
+      "defaultValue": {
+        "items": []
+      }
+    },
+    "serviceBusNamespace": {
+      "type": "string",
+      "defaultValue": ""
+    },
+    "stack": {
+      "type": "string",
+      "defaultValue": ""
+    }
+  },
+  "variables": {
+    "services": "[parameters('servicesConfig').items]",
+    "apps": "[filter(variables('services'), lambda('service', not(equals(lambdaVariables('service').role, 'jobs'))))]",
+    "jobs": "[filter(variables('services'), lambda('service', equals(lambdaVariables('service').role, 'jobs')))]"
+  },
+  "resources": [
+    {
+      "copy": {
+        "name": "containerApps",
+        "count": "[length(variables('apps'))]"
+      },
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('apps')[copyIndex()].name]",
+      "location": "[resourceGroup().location]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', parameters('identityId'))]": {}
+        }
+      },
+      "properties": {
+        "managedEnvironmentId": "[parameters('containerEnvironmentId')]",
+        "configuration": "[union(createObject('activeRevisionsMode', 'Single', 'registries', createArray(createObject('server', parameters('acrLoginServer'), 'identity', parameters('identityId')))), if(variables('apps')[copyIndex()].externalIngress, createObject('ingress', createObject('external', true(), 'targetPort', variables('apps')[copyIndex()].targetPort, 'transport', 'auto', 'allowInsecure', false(), 'customDomains', coalesce(tryGet(variables('apps')[copyIndex()], 'customDomains'), createArray()))), createObject()))]",
+        "template": {
+          "containers": [
+            {
+              "name": "[variables('apps')[copyIndex()].name]",
+              "image": "[variables('apps')[copyIndex()].image]",
+              "command": "[variables('apps')[copyIndex()].command]",
+              "args": "[variables('apps')[copyIndex()].args]",
+              "env": "[variables('apps')[copyIndex()].env]",
+              "resources": {
+                "cpu": "[variables('apps')[copyIndex()].cpu]",
+                "memory": "[variables('apps')[copyIndex()].memory]"
+              }
+            }
+          ],
+          "scale": "[union(createObject('minReplicas', variables('apps')[copyIndex()].minReplicas, 'maxReplicas', variables('apps')[copyIndex()].maxReplicas), if(empty(coalesce(tryGet(variables('apps')[copyIndex()], 'scaleQueue'), '')), createObject(), createObject('rules', createArray(createObject('name', 'service-bus-queue', 'custom', createObject('type', 'azure-servicebus', 'identity', parameters('identityId'), 'metadata', createObject('queueName', variables('apps')[copyIndex()].scaleQueue, 'namespace', parameters('serviceBusNamespace'), 'messageCount', '1')))))))]"
+        }
+      }
+    },
+    {
+      "copy": {
+        "name": "containerJobs",
+        "count": "[length(variables('jobs'))]"
+      },
+      "type": "Microsoft.App/jobs",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('jobs')[copyIndex()].name]",
+      "location": "[resourceGroup().location]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', parameters('identityId'))]": {}
+        }
+      },
+      "properties": {
+        "environmentId": "[parameters('containerEnvironmentId')]",
+        "configuration": "[union(createObject('replicaTimeout', parameters('jobReplicaTimeout'), 'replicaRetryLimit', parameters('jobReplicaRetryLimit'), 'registries', createArray(createObject('server', parameters('acrLoginServer'), 'identity', parameters('identityId')))), if(empty(variables('jobs')[copyIndex()].schedule), createObject('triggerType', 'Manual', 'manualTriggerConfig', createObject('parallelism', parameters('jobParallelism'), 'replicaCompletionCount', parameters('jobCompletionCount'))), createObject('triggerType', 'Schedule', 'scheduleTriggerConfig', createObject('cronExpression', variables('jobs')[copyIndex()].schedule, 'parallelism', parameters('jobParallelism'), 'replicaCompletionCount', parameters('jobCompletionCount')))))]",
+        "template": {
+          "containers": [
+            {
+              "name": "[variables('jobs')[copyIndex()].name]",
+              "image": "[variables('jobs')[copyIndex()].image]",
+              "command": "[variables('jobs')[copyIndex()].command]",
+              "args": "[variables('jobs')[copyIndex()].args]",
+              "env": "[variables('jobs')[copyIndex()].env]",
+              "resources": {
+                "cpu": "[variables('jobs')[copyIndex()].cpu]",
+                "memory": "[variables('jobs')[copyIndex()].memory]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "copy": {
+        "name": "schedules",
+        "count": "[length(parameters('schedulesConfig').items)]"
+      },
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[parameters('schedulesConfig').items[copyIndex()].name]",
+      "location": "[resourceGroup().location]",
+      "tags": {
+        "portmason-stack": "[parameters('stack')]",
+        "portmason-schedule": "[parameters('schedulesConfig').items[copyIndex()].task]"
+      },
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', parameters('identityId'))]": {}
+        }
+      },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "triggers": {
+            "schedule": {
+              "type": "Recurrence",
+              "recurrence": "[parameters('schedulesConfig').items[copyIndex()].recurrence]"
+            }
+          },
+          "actions": {
+            "publish": {
+              "type": "Http",
+              "inputs": {
+                "method": "POST",
+                "uri": "[format('https://{0}.servicebus.windows.net/{1}/messages?api-version=2017-04', parameters('serviceBusNamespace'), parameters('schedulesConfig').items[copyIndex()].queue)]",
+                "headers": {
+                  "Content-Type": "application/json",
+                  "BrokerProperties": "{\"MessageId\":\"@{workflow().run.name}\"}"
+                },
+                "body": {
+                  "kind": "scheduled",
+                  "task": "[parameters('schedulesConfig').items[copyIndex()].task]",
+                  "id": "@{workflow().run.name}",
+                  "publishedAt": "@{utcNow()}"
+                },
+                "authentication": {
+                  "type": "ManagedServiceIdentity",
+                  "identity": "[parameters('identityId')]",
+                  "audience": "https://servicebus.azure.net"
+                },
+                "retryPolicy": {
+                  "type": "exponential",
+                  "count": 3,
+                  "interval": "PT30S"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "applicationUrls": {
+      "type": "array",
+      "copy": {
+        "count": "[length(variables('apps'))]",
+        "input": "[if(variables('apps')[copyIndex()].externalIngress, format('https://{0}', reference(resourceId('Microsoft.App/containerApps', variables('apps')[copyIndex()].name), '2024-03-01').configuration.ingress.fqdn), '')]"
+      }
+    },
+    "containerAppNames": {
+      "type": "array",
+      "copy": {
+        "count": "[length(variables('apps'))]",
+        "input": "[variables('apps')[copyIndex()].name]"
+      }
+    },
+    "containerJobNames": {
+      "type": "array",
+      "copy": {
+        "count": "[length(variables('jobs'))]",
+        "input": "[variables('jobs')[copyIndex()].name]"
+      }
+    },
+    "scheduleNames": {
+      "type": "array",
+      "copy": {
+        "count": "[length(parameters('schedulesConfig').items)]",
+        "input": "[parameters('schedulesConfig').items[copyIndex()].name]"
+      }
+    }
+  }
+}

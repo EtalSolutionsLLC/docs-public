@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers-observability" --read-only
+
+[[ "${OBSERVABILITY_STORE_PLATFORM_CODE:-}" == local ]] \
+    || die "pm-observability-status currently supports the local adapter" 2
+
+pm_observability_require_compose_service store_service store
+services=("$store_service")
+if observability_is_true "${OBSERVABILITY_DASHBOARD_ENABLED:-false}"; then
+    pm_observability_require_compose_service dashboard_service dashboard
+    services+=("$dashboard_service")
+fi
+pm_observability_local_compose ps "${services[@]}"

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "policy": "Every new Portmason application uses the complete shared account foundation; applications do not copy or select individual authentication implementations.",
+  "requiredCapabilities": [
+    "password_signup_and_signin", "password_change_and_reset", "email_verification",
+    "passkeys", "authenticator_totp", "single_use_recovery_codes",
+    "session_listing_and_revocation", "workspace_membership_and_invitations"
+  ],
+  "schemaFiles": ["001_core.sql", "002_passkeys.sql", "003_invitations.sql", "004_account_security.sql", "005_passkey_names.sql"],
+  "mailExport": "@solutionsetal.com/multisaas-foundation/mail",
+  "mailFunction": "sendEmail",
+  "mailTransport": "existing Bulkemailer contract",
+  "secretEnvironment": ["AUTHENTICATOR_ENCRYPTION_KEY"],
+  "productionSecretSource": "platform-managed environment",
+  "developmentSecretInitializer": "pm-auth-init"
+}

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Deploys the project's unsubscribe page as a Cloudflare Worker on UNSUBSCRIBE_WORKER_ENDPOINT
+# (a route such as example.com/api/unsubscribe*). Everything comes from the project's .env:
+#
+#   UNSUBSCRIBE_WORKER_ENDPOINT   the route (required)
+#   CLOUDFLARE_ZONE_NAME          the route's zone; defaults to the route host's last two labels
+#   CLOUDFLARE_API_TOKEN          or CLOUDFLARE_API_TOKEN_SECRET, a secret reference
+#   CLOUDFLARE_ACCOUNT_ID         optional; looked up with the token when it can see one account
+#   DATABASE_URL / DB_URL         or DATABASE_URL_SECRET, a secret reference; set on the worker
+#   UNSUBSCRIBE_WORKER_CODE_FILE  the worker (default: cloudflare-worker.js); a package.json next
+#                                 to it is installed and bundled with it
+#   UNSUBSCRIBE_WORKER_NAME       (default: STACK-unsubscribe-worker)
+#   WRANGLER_VERSION              used through npx when wrangler isn't installed (default: 4)
+
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+: "${UNSUBSCRIBE_WORKER_NAME:=${STACK}-unsubscribe-worker}"
+: "${UNSUBSCRIBE_WORKER_CODE_FILE:=${SITE_ROOT}/cloudflare-worker.js}"
+: "${UNSUBSCRIBE_WORKER_ENDPOINT:?UNSUBSCRIBE_WORKER_ENDPOINT required: the Cloudflare route, such as example.com/api/unsubscribe*}"
+: "${CLOUDFLARE_ZONE_NAME:=}"
+: "${WRANGLER_VERSION:=4}"
+
+TMP_DIR="$(mktemp -d)"
+
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+
+trap cleanup EXIT
+
+main() {
+    # Values already in the project's .env are used as they are. A secret reference (…_SECRET) is
+    # looked up, in whichever secret store it names, only when its value is missing: a worker deploy
+    # needs nothing from any cloud but Cloudflare.
+    if [[ "${PM_WORKER_SECRETS_LOADED:-0}" != "1" ]]; then
+        local -a secrets=()
+        [[ -n "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_API_TOKEN_SECRET:-}" ]] \
+            || secrets+=(--secret-env "CLOUDFLARE_API_TOKEN|${CLOUDFLARE_API_TOKEN_SECRET}")
+        [[ -n "${DATABASE_URL:-}${DB_URL:-}" || -z "${DATABASE_URL_SECRET:-}" ]] \
+            || secrets+=(--secret-env "DATABASE_URL|${DATABASE_URL_SECRET}")
+        if (( ${#secrets[@]} )); then
+            exec python3 "${PORTMASON_SHARE}/pm-secret.py" run-with-secrets \
+                "${secrets[@]}" \
+                -- \
+                env PM_WORKER_SECRETS_LOADED=1 \
+                bash "$0" "$@"
+        fi
+    fi
+
+    : "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN or CLOUDFLARE_API_TOKEN_SECRET required}"
+    export CLOUDFLARE_API_TOKEN
+
+    # Wrangler finds the account through /memberships, a user-level endpoint an account API token
+    # (cfat_...) cannot use. Give it the account: from .env, or the one account the token can see.
+    if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+        pm_cloudflare_account_id CLOUDFLARE_ACCOUNT_ID "$CLOUDFLARE_API_TOKEN"
+        [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] \
+            || die "Set CLOUDFLARE_ACCOUNT_ID in .env: the token could not name a single Cloudflare account" 2
+        log INFO "Cloudflare account found from the API token" "account_id=$CLOUDFLARE_ACCOUNT_ID"
+    fi
+    export CLOUDFLARE_ACCOUNT_ID
+    local database_url="${DATABASE_URL:-${DB_URL:-}}"
+    [[ -n "$database_url" ]] || die "DATABASE_URL, DB_URL or DATABASE_URL_SECRET required" 2
+
+    [[ -f "$UNSUBSCRIBE_WORKER_CODE_FILE" ]] || \
+        die "worker file not found: $UNSUBSCRIBE_WORKER_CODE_FILE"
+
+    local route_host zone
+    route_host="${UNSUBSCRIBE_WORKER_ENDPOINT%%/*}"
+    zone="${CLOUDFLARE_ZONE_NAME:-$(awk -F. '{ print $(NF-1) "." $NF }' <<<"$route_host")}"
+
+    log INFO "Preparing temporary deployment package"
+
+    mkdir -p "$TMP_DIR/src"
+    cp "$UNSUBSCRIBE_WORKER_CODE_FILE" "$TMP_DIR/src/index.js"
+
+    # The worker's own packages (such as the Postgres driver), installed and bundled with it.
+    local worker_dir
+    worker_dir="$(dirname -- "$UNSUBSCRIBE_WORKER_CODE_FILE")"
+    if [[ -f "$worker_dir/package.json" ]]; then
+        cp "$worker_dir/package.json" "$TMP_DIR/"
+        [[ ! -f "$worker_dir/package-lock.json" ]] || cp "$worker_dir/package-lock.json" "$TMP_DIR/"
+        log INFO "Installing worker packages"
+        (cd "$TMP_DIR" && if [[ -f package-lock.json ]]; then npm ci --omit=dev --no-audit --no-fund; else npm install --omit=dev --no-audit --no-fund; fi) \
+            || die "npm install failed for the worker" 2
+    fi
+
+    # nodejs_compat lets Node packages such as pg run; the route is created by the deploy itself.
+    jq -n \
+        --arg name "$UNSUBSCRIBE_WORKER_NAME" \
+        --arg date "$(date +%F)" \
+        --arg pattern "$UNSUBSCRIBE_WORKER_ENDPOINT" \
+        --arg zone "$zone" \
+        '{name: $name, main: "src/index.js", compatibility_date: $date,
+          compatibility_flags: ["nodejs_compat"],
+          routes: [{pattern: $pattern, zone_name: $zone}]}' \
+        > "$TMP_DIR/wrangler.json"
+
+    pushd "$TMP_DIR" >/dev/null
+
+    log INFO "Deploying worker" "name=$UNSUBSCRIBE_WORKER_NAME" "route=$UNSUBSCRIBE_WORKER_ENDPOINT" "zone=$zone"
+    pm_wrangler deploy
+
+    log INFO "Updating worker secrets"
+    printf '%s' "$database_url" | pm_wrangler secret put DATABASE_URL
+
+    popd >/dev/null
+
+    log INFO "Deployment complete" "url=https://${UNSUBSCRIBE_WORKER_ENDPOINT%\*}"
+}
+
+main "$@"

@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CUR_SCRIPT="$(basename -- "${BASH_SOURCE[0]}")"
+: "${PORTMASON_SHARE:="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)"}"
+. "${PORTMASON_SHARE}/pm-helpers"
+#---------------------DO NOT CHANGE ANYTHING ABOBVE THIS LINE---------------------------
+
+# pm-run-scheduled-task: kicks off one of the project's scheduled tasks now, off its schedule.
+#
+# Run it where you run pm-setup: the repo root (dev) or a deploy folder (deploy/prd). It lists the
+# tasks the project schedules (the SCHEDULE_<NAME> settings of its scheduler service), numbered,
+# with each one's cron and its next scheduled run in the scheduler's time zone, then asks which one
+# to start.
+#
+# Starting a task publishes it to the project's queue, exactly as its schedule would, so the worker
+# runs it the usual way (telemetry, retries):
+#   - when the folder's scheduler container is running (dev), inside that container;
+#   - otherwise (a cloud deployment, where the platform runs the schedules), once in the project's
+#     app image with this folder's decrypted settings. Production asks you to confirm first.
+#
+# Usage: pm-run-scheduled-task [number | task-name] [--yes] [--list]
+#   number / task-name  start that task without the menu
+#   --list              only list the tasks and their next runs
+#   --yes               don't ask to confirm a production run
+
+
+usage() { sed -n '/^# Usage:/,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; }
+
+choice=""
+list_only=false
+assume_yes=false
+while (($#)); do
+    case "$1" in
+        --list) list_only=true ;;
+        --yes|-y) assume_yes=true ;;
+        -h|--help) usage; exit 0 ;;
+        -*) usage; die "Unknown option: $1" 2 ;;
+        *) [[ -z "$choice" ]] || die "Name one task." 2; choice="$1" ;;
+    esac
+    shift
+done
+
+work_dir="$(pwd -P)"
+[[ -f "${work_dir}/docker-compose.yml" ]] \
+    || die "No docker-compose.yml here. Run ${CUR_SCRIPT} from the repo root or a deploy folder (deploy/prd), as you would pm-setup." 2
+have docker || die "docker is required." 2
+have python3 || die "python3 is required." 2
+have jq || ensure_jq
+
+deploy_label="dev"
+if is_deploy_snapshot_dir; then deploy_label="$(basename -- "$work_dir")"; fi
+
+# This folder's settings, decrypted, in one private file: they fill in the compose file's
+# ${...} values (custom schedules) and, for a cloud run, the task's environment.
+tmp_dir="$(mktemp -d)"
+chmod 700 "$tmp_dir"
+trap 'rm -rf -- "$tmp_dir"' EXIT
+env_file="${tmp_dir}/env"
+: > "$env_file"
+chmod 600 "$env_file"
+for name in .env .env.generated; do
+    [[ -f "${work_dir}/${name}" ]] || continue
+    if grep -q 'ENC\[AES256_GCM' "${work_dir}/${name}"; then
+        pm_decrypt_file "${work_dir}/${name}" decrypted || die "Couldn't decrypt ${name}." 2
+        printf '%s\n' "$decrypted" >> "$env_file"
+        unset decrypted
+    else
+        cat -- "${work_dir}/${name}" >> "$env_file"
+    fi
+done
+# The last value of a key wins (.env.generated over .env), as docker compose reads them.
+
+config_json="$(docker compose --project-directory "$work_dir" --env-file "$env_file" config --format json 2>"${tmp_dir}/config.err")" \
+    || die "docker compose couldn't read this folder's compose file: $(tail -3 "${tmp_dir}/config.err")" 2
+
+# Every SCHEDULE_<NAME>="<cron>|<command>" of the service that has them, one per line, fields split
+# by the unit separator (\x1f): bash's read merges empty fields split by tabs, which shifted the
+# columns when a service has no container_name (a cloud deployment).
+tasks_tsv="$(jq -r '
+  .services | to_entries[]
+  | .key as $service | .value as $svc
+  | ($svc.environment // {}) as $env
+  | ($env | if type == "array" then map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries else . end) as $vars
+  | $vars | to_entries[] | select(.key | startswith("SCHEDULE_"))
+  | (.value | index("|")) as $bar | select($bar != null)
+  | [ ($service), ($svc.container_name // ""), ($svc.image // ""), ($vars.TZ // "UTC"),
+      (.value[$bar+1:] | split(" ") | last),
+      (.value[:$bar] | gsub("^\\s+|\\s+$"; "")),
+      (.value[$bar+1:] | gsub("^\\s+|\\s+$"; "")) ] | join("\u001f")' <<<"$config_json")"
+[[ -n "$tasks_tsv" ]] || die "This project schedules no tasks (no SCHEDULE_<NAME> settings in docker-compose.yml)." 1
+
+mapfile -t task_lines <<<"$tasks_tsv"
+
+# The next run of each cron in the scheduler's time zone. Standard five-field cron: lists, ranges,
+# steps and names; a restricted day-of-month and day-of-week match either, as cron does.
+next_runs="$(printf '%s\n' "${task_lines[@]}" | python3 -c '
+import sys, datetime
+from zoneinfo import ZoneInfo
+NAMES = {"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,"jul":7,"aug":8,"sep":9,"oct":10,"nov":11,"dec":12,
+         "sun":0,"mon":1,"tue":2,"wed":3,"thu":4,"fri":5,"sat":6}
+def field(text, lo, hi):
+    values = set()
+    for part in text.lower().split(","):
+        part, _, step = part.partition("/")
+        step = int(step or 1)
+        if part == "*": a, b = lo, hi
+        elif "-" in part:
+            a, b = (int(NAMES.get(x, x)) for x in part.split("-", 1))
+        else:
+            a = int(NAMES.get(part, part)); b = hi if step > 1 else a
+        values.update(range(a, b + 1, step))
+    return values
+def next_run(cron, tz):
+    minute, hour, dom, month, dow = cron.split()
+    mins, hours, months = field(minute, 0, 59), field(hour, 0, 23), field(month, 1, 12)
+    doms, dows = field(dom, 1, 31), {d % 7 for d in field(dow, 0, 7)}
+    any_dom, any_dow = dom == "*", dow == "*"
+    zone = ZoneInfo(tz)
+    t = datetime.datetime.now(zone).replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    for _ in range(366 * 24 * 60):
+        day_ok = (t.day in doms and t.isoweekday() % 7 in dows) if (any_dom or any_dow) else (t.day in doms or t.isoweekday() % 7 in dows)
+        if t.month not in months or not day_ok:
+            t = (t + datetime.timedelta(days=1)).replace(hour=0, minute=0); continue
+        if t.hour not in hours:
+            t = (t + datetime.timedelta(hours=1)).replace(minute=0); continue
+        if t.minute in mins:
+            return t.strftime("%a %b %d %H:%M %Z")
+        t += datetime.timedelta(minutes=1)
+    return "never"
+for line in sys.stdin:
+    cols = line.rstrip("\n").split("\x1f")
+    try: print(next_run(cols[5], cols[3] or "UTC"))
+    except Exception: print("unknown")
+')"
+mapfile -t next_lines <<<"$next_runs"
+
+printf '\nScheduled tasks (%s, %s):\n\n' "$(basename -- "$(dirname -- "$work_dir")")/$(basename -- "$work_dir")" "$deploy_label" >&2
+width=4
+for line in "${task_lines[@]}"; do IFS=$'\x1f' read -r _ _ _ _ name _ _ <<<"$line"; ((${#name} > width)) && width=${#name}; done
+for i in "${!task_lines[@]}"; do
+    IFS=$'\x1f' read -r _ _ _ _ name cron _ <<<"${task_lines[$i]}"
+    printf '  %2d) %-*s  next %-24s (%s)\n' "$((i + 1))" "$width" "$name" "${next_lines[$i]}" "$cron" >&2
+done
+printf '\n' >&2
+"$list_only" && exit 0
+
+if [[ -z "$choice" ]]; then
+    [[ -t 0 ]] || die "Name a task (number or name) when not running interactively." 2
+    read -r -p "Number of the task to start now (Enter to cancel): " choice
+    [[ -n "$choice" ]] || { info "Nothing started."; exit 0; }
+fi
+index=""
+if [[ "$choice" =~ ^[0-9]+$ ]]; then
+    ((choice >= 1 && choice <= ${#task_lines[@]})) && index=$((choice - 1))
+else
+    for i in "${!task_lines[@]}"; do
+        IFS=$'\x1f' read -r _ _ _ _ name _ _ <<<"${task_lines[$i]}"
+        [[ "$name" == "$choice" ]] && index=$i
+    done
+fi
+[[ -n "$index" ]] || die "No task ${choice}: choose 1-${#task_lines[@]}." 2
+
+IFS=$'\x1f' read -r service container image _ name _ command <<<"${task_lines[$index]}"
+
+running=""
+if [[ -n "$container" ]]; then
+    running="$(docker ps --filter "name=^/${container}$" --filter status=running --format '{{.Names}}' 2>/dev/null || true)"
+fi
+
+if [[ -n "$running" ]]; then
+    info "Starting ${name} through ${container}"
+    docker exec "$container" sh -c "$command"
+else
+    if [[ "$deploy_label" == "prd" || "$deploy_label" == "prod" || "$deploy_label" == "production" ]] && ! "$assume_yes"; then
+        [[ -t 0 ]] || die "Starting ${name} in ${deploy_label} needs --yes when not running interactively." 2
+        read -r -p "Start ${name} in ${deploy_label} now? [y/N] " answer
+        [[ "$answer" =~ ^[Yy]$ ]] || { info "Nothing started."; exit 0; }
+    fi
+    [[ -n "$image" ]] || die "The ${service} service names no image to run ${name} with." 2
+    docker image inspect "$image" >/dev/null 2>&1 \
+        || die "Image ${image} isn't on this machine. Build it first (pm-setup), then run ${CUR_SCRIPT} again." 2
+    # The service's resolved environment with this folder's decrypted settings over it (compose
+    # reads its env_file as it is on disk, which may be encrypted), the schedules themselves left out.
+    task_env="${tmp_dir}/task.env"
+    jq -r --arg service "$service" '
+      (.services[$service].environment // {})
+      | (if type == "array" then map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries else . end)
+      | to_entries[] | select((.key | startswith("SCHEDULE_")) | not)
+      | select((.value // "" | tostring) | test("ENC\\[AES256_GCM") | not)
+      | "\(.key)=\(.value // "" | tostring | gsub("\n"; " "))"' <<<"$config_json" > "$task_env"
+    # docker run takes values as written: drop the quotes dotenv files may put around them.
+    grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env_file" \
+        | sed -E "s/^([A-Za-z_][A-Za-z0-9_]*)=\"(.*)\"$/\1=\2/; s/^([A-Za-z_][A-Za-z0-9_]*)='(.*)'$/\1=\2/" >> "$task_env" || true
+    info "Starting ${name} in ${deploy_label} (publishing it to the deployment's queue)"
+    docker run --rm --env-file "$task_env" --entrypoint sh "$image" -c "$command"
+fi
+info "Started ${name}: the worker picks it up from the queue."

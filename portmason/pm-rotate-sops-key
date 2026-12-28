@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${PORTMASON_SHARE:="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)"}"
+: "${PM_ENTRY_SCRIPT:=pm-rotate-sops-key}"
+# pm-log rather than pm-helpers: this runs from a folder of projects (such as ~/code), not from
+# inside one, so there is no project .env to load.
+. "${PORTMASON_SHARE}/pm-log"
+
+# Moves every SOPS file under the current folder from one age key to another.
+#
+#   pm-rotate-sops-key --old <age1…> --new <age1…> [--dry-run]
+#
+# capture/ (pm-capture-state snapshots) and portmason/ (staged copies) folders are always skipped.
+# For each file encrypted to the old key it backs the file up, then runs `sops rotate`: a fresh
+# data key, every value re-encrypted, the new recipient added and the old one removed. Other
+# recipients are kept. .sops.yaml files have the old public key replaced with the new one.
+# Every rotated file is then decrypted using only the new key, to prove nothing depends on the
+# old one. Secrets are never printed; plaintext never touches the disk.
+#
+# Both private keys must be in the age keys file (SOPS_AGE_KEY_FILE, default
+# ~/.config/sops/age/keys.txt). Backups (still encrypted) go to
+# ${XDG_STATE_HOME:-~/.local/state}/pm-rotate-sops-key/<time>/, outside every repository.
+
+die() {
+    log CRITICAL "$1"
+    exit "${2:-1}"
+}
+
+usage() {
+    printf 'Usage: %s --old <age public key> --new <age public key> [--dry-run]\n' "${0##*/}" >&2
+    exit 2
+}
+
+parse_args() {
+    OLD_KEY=''; NEW_KEY=''; DRY_RUN=0
+    while (( $# )); do
+        case "$1" in
+            --old) OLD_KEY="${2:-}"; shift 2 ;;
+            --new) NEW_KEY="${2:-}"; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            -h|--help) usage ;;
+            *) usage ;;
+        esac
+    done
+    local key
+    for key in "$OLD_KEY" "$NEW_KEY"; do
+        [[ "$key" =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || die "Not an age public key: '${key}'" 2
+    done
+    [[ "$OLD_KEY" != "$NEW_KEY" ]] || die "The old and new keys are the same" 2
+}
+
+# The dotenv names SOPS can't infer, as pm-secret.py recognises them.
+format_args() {
+    local name="${1##*/}"
+    if [[ "$name" == .env || "$name" == .env.* || "$name" == *.env ]]; then
+        printf '%s\n' --input-type dotenv --output-type dotenv
+    fi
+}
+
+# Writes the private key whose public key is $1 into file $2, or fails. The secret goes through a
+# pipe, never a command line.
+extract_identity() {
+    local wanted="$1" target="$2" keys_file="${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}" line
+    [[ -r "$keys_file" ]] || die "Cannot read the age keys file: $keys_file" 2
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" == AGE-SECRET-KEY-* ]] || continue
+        if [[ "$(printf '%s\n' "$line" | age-keygen -y 2>/dev/null)" == "$wanted" ]]; then
+            printf '%s\n' "$line" > "$target"
+            return 0
+        fi
+    done < "$keys_file"
+    return 1
+}
+
+# Encrypted files that list the old key, and .sops.yaml files that name it.
+find_targets() {
+    ENCRYPTED=(); CONFIGS=()
+    local file
+    while IFS= read -r -d '' file; do
+        if [[ "${file##*/}" == .sops.yaml ]]; then
+            CONFIGS+=("$file")
+        elif is_sops_file "$file"; then
+            ENCRYPTED+=("$file")
+        fi
+    # capture/ and portmason/ folders are always excluded: snapshots and staged copies.
+    done < <(find "$PWD" \( -name .git -o -name node_modules -o -name portmason -o -name capture -o -name logs \) \
+        -prune -o -type f -size -5M -print0 | xargs -0r grep -lZF -- "$OLD_KEY" 2>/dev/null)
+}
+
+# SOPS decides, so a log or diff that merely mentions the key isn't mistaken for one.
+is_sops_file() {
+    local format
+    mapfile -t format < <(format_args "$1")
+    sops filestatus "${format[@]:0:2}" "$1" 2>/dev/null | grep -q '"encrypted":[[:space:]]*true'
+}
+
+backup() {
+    local file="$1" target="${BACKUP_DIR}/${1#"$PWD"/}"
+    mkdir -p -- "$(dirname -- "$target")"
+    cp -p -- "$file" "$target"
+}
+
+restore() {
+    cp -p -- "${BACKUP_DIR}/${1#"$PWD"/}" "$1"
+}
+
+rotate_file() {
+    local file="$1" format
+    mapfile -t format < <(format_args "$file")
+    backup "$file"
+    if ! sops rotate -i "${format[@]}" --add-age "$NEW_KEY" --rm-age "$OLD_KEY" "$file" 2> "$ERRORS"; then
+        restore "$file"
+        log ERROR "could not rotate; left unchanged" "file=$file" "sops=$(tr '\n' ' ' < "$ERRORS" | cut -c1-300)"
+        return 1
+    fi
+    if grep -qF -- "$OLD_KEY" "$file"; then
+        restore "$file"
+        log ERROR "old key still listed after rotation; left unchanged" "file=$file"
+        return 1
+    fi
+    # Proof: it opens with the new key alone.
+    if ! env -u SOPS_AGE_KEY -u SOPS_AGE_KEY_CMD SOPS_AGE_KEY_FILE="$NEW_IDENTITY" \
+        sops decrypt "${format[@]}" "$file" > /dev/null 2> "$ERRORS"; then
+        restore "$file"
+        log ERROR "does not open with the new key alone; left unchanged" "file=$file"
+        return 1
+    fi
+    log INFO "rotated" "file=$file"
+}
+
+main() {
+    parse_args "$@"
+    command -v sops >/dev/null || die "sops is required" 2
+    command -v age-keygen >/dev/null || die "age-keygen is required" 2
+
+    find_targets
+    log INFO "found files using the old key" "root=$PWD" "encrypted=${#ENCRYPTED[@]}" "sops_configs=${#CONFIGS[@]}"
+    local file
+    for file in "${ENCRYPTED[@]}" "${CONFIGS[@]}"; do log INFO "target" "file=$file"; done
+    (( ${#ENCRYPTED[@]} + ${#CONFIGS[@]} )) || return 0
+    (( DRY_RUN )) && { log INFO "dry run: nothing changed"; return 0; }
+
+    umask 077
+    NEW_IDENTITY="$(mktemp)"
+    ERRORS="$(mktemp)"
+    trap 'rm -f -- "$NEW_IDENTITY" "$ERRORS"' EXIT
+    extract_identity "$NEW_KEY" "$NEW_IDENTITY" || die "The new key's private key is not in the age keys file" 2
+    BACKUP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pm-rotate-sops-key/$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p -- "$BACKUP_DIR"
+
+    local failed=0
+    for file in "${ENCRYPTED[@]}"; do rotate_file "$file" || failed=$(( failed + 1 )); done
+    for file in "${CONFIGS[@]}"; do
+        backup "$file"
+        sed -i "s/${OLD_KEY}/${NEW_KEY}/g" "$file"
+        log INFO "updated recipients" "file=$file"
+    done
+
+    log INFO "backups of the originals (still encrypted)" "dir=$BACKUP_DIR"
+    (( failed == 0 )) || die "${failed} file(s) were not rotated; see the errors above" 1
+    log INFO "every file now uses the new key; update SOPS_AGE_RECIPIENTS and the cloud copies of the private key"
+}
+
+main "$@"

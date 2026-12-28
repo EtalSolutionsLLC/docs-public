@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Deploys the sanctions Worker (share/cloudflare/sanctions-worker.js) on every hostname of the named
+# Cloudflare zones: it refuses visitors in comprehensively sanctioned countries and regions with 451
+# before any request reaches an app. Each zone gets two routes, "<zone>/*" and "*.<zone>/*", set to
+# fail closed: past the Workers plan's request limit, requests are refused, never let through
+# unchecked. Raising the limit is the account's Workers plan (Workers & Pages, Plans); nothing here
+# changes for it.
+#
+# One run covers every Cloudflare account: each CLOUDFLARE_ABUSE_TOKEN_<ACCOUNT> (corp-worker's tokens,
+# one per account) deploys the Worker to the named zones in its own account. A named zone that no
+# token's account holds fails the run.
+#
+#   SANCTIONS_WORKER_ZONES           the zones, e.g. "bsttm.com,solutionsetal.com" (required)
+#   CLOUDFLARE_ABUSE_TOKEN_<ACCOUNT> one per account; besides corp-worker's own permissions:
+#                                    Account: Workers Scripts: Edit; Zone: Workers Routes: Edit
+#   SANCTIONED_COUNTRIES     e.g. "CU,IR,KP,SY"        } both read from public.sanctions_regions
+#   SANCTIONED_REGIONS       e.g. "UA-43,UA-40,UA-14"  } through the project's database when unset
+#   SANCTIONS_WORKER_NAME    (default: sanctions-gate)
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+: "${SANCTIONS_WORKER_NAME:=sanctions-gate}"
+WORKER_FILE="${PORTMASON_SHARE}/share/cloudflare/sanctions-worker.js"
+
+# The countries and regions, from public.sanctions_regions unless both are given: codes without a
+# dash are countries (CU), codes with one are regions (UA-43).
+pm_sanctions_worker_lists() {
+    [[ -n "${SANCTIONED_COUNTRIES:-}" && -n "${SANCTIONED_REGIONS:-}" ]] && return 0
+    declare -F db_rt >/dev/null 2>&1 \
+        || die "Set SANCTIONED_COUNTRIES and SANCTIONED_REGIONS, or run where the project's database is configured" 2
+    local rows
+    rows="$(db_rt --tuples-only --no-align --command 'SELECT code FROM public.sanctions_regions ORDER BY code')" \
+        || die "Could not read public.sanctions_regions" 2
+    SANCTIONED_COUNTRIES="$(grep -v -- '-' <<<"$rows" | paste -sd, -)"
+    SANCTIONED_REGIONS="$(grep -- '-' <<<"$rows" | paste -sd, -)"
+}
+
+# The Workers routes API call for one zone (method, path suffix, optional JSON body).
+pm_sanctions_routes_api() {
+    local method="${1:?method required}" path="${2:?path required}" body="${3:-}"
+    local -a args=(--silent --show-error --fail-with-body --request "$method" --config -)
+    [[ -z "$body" ]] || args+=(--header 'Content-Type: application/json' --data "$body")
+    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
+        | curl "${args[@]}" "https://api.cloudflare.com/client/v4${path}"
+}
+
+# One account's deploy, with its token: the Worker on the named zones in that account, each route
+# set to fail closed.
+pm_sanctions_deploy_account() {
+    local token="${1:?token required}" name="${2:?token name required}"
+    CLOUDFLARE_API_TOKEN="$token"
+    CLOUDFLARE_ACCOUNT_ID=""
+    pm_cloudflare_account_id CLOUDFLARE_ACCOUNT_ID "$CLOUDFLARE_API_TOKEN"
+    [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] \
+        || die "CLOUDFLARE_ABUSE_TOKEN_${name^^} must see exactly one Cloudflare account" 2
+    export CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+
+    local work_dir zones_json zone zone_account
+    local -a account_zones=()
+    for zone in $(tr ',' '\n' <<<"$SANCTIONS_WORKER_ZONES" | sed 's/^ *//; s/ *$//' | grep -v '^$'); do
+        zone_account="$(pm_sanctions_routes_api GET "/zones?name=${zone}" | jq -r '.result[0].account.id // empty')"
+        if [[ "$zone_account" == "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            account_zones+=("$zone")
+        else
+            log INFO "Zone is in another account; that account's token covers it" "zone=$zone" "token=$name"
+        fi
+    done
+    if ((${#account_zones[@]} == 0)); then
+        log INFO "No named zone is in this account; nothing to deploy there" "token=$name" "account=$CLOUDFLARE_ACCOUNT_ID"
+        return 0
+    fi
+
+    work_dir="$(mktemp -d)"
+    # Removed when this account's deploy returns; the trap then clears itself (traps aren't per function).
+    trap 'rm -rf -- "${work_dir:-}"; trap - RETURN' RETURN
+    mkdir -p "$work_dir/src"
+    cp "$WORKER_FILE" "$work_dir/src/index.js"
+    zones_json="$(printf '%s\n' "${account_zones[@]}" | jq -R . | jq -s .)"
+    jq -n \
+        --arg name "$SANCTIONS_WORKER_NAME" \
+        --arg date "$(date +%F)" \
+        --arg countries "$SANCTIONED_COUNTRIES" \
+        --arg regions "$SANCTIONED_REGIONS" \
+        --argjson zones "$zones_json" \
+        '{name: $name, main: "src/index.js", compatibility_date: $date,
+          vars: {SANCTIONED_COUNTRIES: $countries, SANCTIONED_REGIONS: $regions},
+          routes: [$zones[] | ({pattern: (. + "/*"), zone_name: .}, {pattern: ("*." + . + "/*"), zone_name: .})]}' \
+        > "$work_dir/wrangler.json"
+
+    log INFO "Deploying the sanctions Worker" "name=$SANCTIONS_WORKER_NAME" "zones=${account_zones[*]}" \
+        "countries=$SANCTIONED_COUNTRIES" "regions=$SANCTIONED_REGIONS"
+    (cd "$work_dir" && pm_wrangler deploy) || die "Wrangler could not deploy the sanctions Worker" 2
+
+    # Fail closed on every route of this Worker: over the plan's limit, refuse rather than skip it.
+    local zone_id routes route_id pattern
+    for zone in $(jq -r '.[]' <<<"$zones_json"); do
+        zone_id="$(pm_sanctions_routes_api GET "/zones?name=${zone}" | jq -r '.result[0].id // empty')"
+        [[ -n "$zone_id" ]] || die "The token cannot see zone $zone" 2
+        routes="$(pm_sanctions_routes_api GET "/zones/${zone_id}/workers/routes")"
+        while IFS=$'\t' read -r route_id pattern; do
+            [[ -n "$route_id" ]] || continue
+            pm_sanctions_routes_api PUT "/zones/${zone_id}/workers/routes/${route_id}" \
+                "$(jq -cn --arg pattern "$pattern" --arg script "$SANCTIONS_WORKER_NAME" \
+                    '{pattern: $pattern, script: $script, request_limit_fail_open: false}')" >/dev/null
+            log INFO "Sanctions Worker route fails closed" "zone=$zone" "route=$pattern"
+        done < <(jq -r --arg script "$SANCTIONS_WORKER_NAME" \
+            '.result[] | select(.script == $script) | [.id, .pattern] | @tsv' <<<"$routes")
+        jq -e --arg script "$SANCTIONS_WORKER_NAME" --arg zone "$zone" \
+            '[.result[] | select(.script == $script) | .pattern] | (index($zone + "/*") != null) and (index("*." + $zone + "/*") != null)' \
+            <<<"$routes" >/dev/null || die "The sanctions Worker is not routed on all of $zone" 2
+    done
+    for zone in "${account_zones[@]}"; do PM_SANCTIONS_DEPLOYED_ZONES["$zone"]="$name"; done
+    log INFO "Sanctions Worker deployed" "zones=${account_zones[*]}" "token=$name" "account=$CLOUDFLARE_ACCOUNT_ID"
+}
+
+declare -gA PM_SANCTIONS_DEPLOYED_ZONES=()
+
+main() {
+    : "${SANCTIONS_WORKER_ZONES:?SANCTIONS_WORKER_ZONES required: the zones to cover, e.g. bsttm.com}"
+    [[ -r "$WORKER_FILE" ]] || die "Sanctions Worker not found: $WORKER_FILE" 2
+
+    local var zone
+    local -a token_vars=() missing=()
+    for var in $(compgen -v | grep -E '^CLOUDFLARE_ABUSE_TOKEN_[A-Z0-9_]+$' | sort); do
+        [[ -n "${!var}" ]] && token_vars+=("$var")
+    done
+    ((${#token_vars[@]})) || die "Set a CLOUDFLARE_ABUSE_TOKEN_<ACCOUNT> for each Cloudflare account" 2
+
+    pm_sanctions_worker_lists
+    [[ -n "${SANCTIONED_COUNTRIES}${SANCTIONED_REGIONS}" ]] || die "The sanctioned countries and regions are empty" 2
+
+    for var in "${token_vars[@]}"; do
+        pm_sanctions_deploy_account "${!var}" "$(tr '[:upper:]' '[:lower:]' <<<"${var#CLOUDFLARE_ABUSE_TOKEN_}")"
+    done
+
+    for zone in $(tr ',' '\n' <<<"$SANCTIONS_WORKER_ZONES" | sed 's/^ *//; s/ *$//' | grep -v '^$'); do
+        [[ -n "${PM_SANCTIONS_DEPLOYED_ZONES[$zone]:-}" ]] || missing+=("$zone")
+    done
+    ((${#missing[@]} == 0)) || die "No token's Cloudflare account holds: ${missing[*]}" 2
+    log INFO "Sanctions Worker deployed on every named zone" "zones=$SANCTIONS_WORKER_ZONES"
+}
+main "$@"

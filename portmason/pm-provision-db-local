@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+pm_provision_db_platform() {
+    [[ "${DB_PLATFORM_CODE:-}" == "local" ]] \
+        || die "pm-provision-db-local requires DB_PLATFORM_CODE=local" 2
+
+    : "${DB_NAME:?DB_NAME required}"
+    : "${DB_USER:?DB_USER required}"
+    : "${DB_USER_PASSWORD:?DB_USER_PASSWORD required}"
+
+    pm_local_db_target
+    if [[ -n "$PM_DB_SHARED_HOST" ]]; then
+        pm_provision_db_shared
+        return 0
+    fi
+
+    local service="$PM_DB_SERVICE"
+    env_init_set PM_DB_SERVICE "$service"
+    # The stack-qualified container name (e.g. nft-studio-dev-db), never a bare "db" that
+    # another stack on a shared network could also answer to.
+    env_init_set DB_HOST "$(pm_local_db_own_host "$service")"
+    # Inside Docker every project's database listens on 5432 on its own network; only the
+    # laptop-facing port (DB_HOST_PORT) differs between projects.
+    pm_local_db_assign_host_port
+    env_init_set DB_PORT 5432
+    env_init_set DB_ADMIN_USER "${DB_ADMIN_USER:-$DB_ADMIN_USER}"
+    env_init_set DB_ADMIN_PASSWORD "${DB_ADMIN_PASSWORD:-$DB_ADMIN_PASSWORD}"
+
+    pm_local_db_publish_urls
+
+    log INFO "pm-provision-db-local: starting database service" \
+        "service=$service"
+
+    # --remove-orphans retires a container left from an old service name (e.g. "db" before it
+    # became "<app>-db"), so the renamed service can take its port and data volume.
+    "${PM_COMPOSE_CMD[@]}" up -d --remove-orphans "$service"
+
+    local attempt
+    local max_attempts="${PM_DB_READY_ATTEMPTS:-30}"
+    local wait_seconds="${PM_DB_READY_INTERVAL_SECONDS:-3}"
+
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        if "${PM_COMPOSE_CMD[@]}" exec -T "$service" \
+            sh -c 'exec pg_isready --host localhost --port "${PGPORT:-5432}" --username "$1"' \
+                pm-db-readiness "$DB_ADMIN_USER" \
+                >/dev/null 2>&1; then
+            log INFO "pm-provision-db-local: database service ready" \
+                "service=$service" \
+                "attempt=$attempt"
+            break
+        fi
+
+        if (( attempt == max_attempts )); then
+            log ERROR "pm-provision-db-local: database service readiness failed" \
+                "service=$service" \
+                "attempts=$max_attempts"
+
+            "${PM_COMPOSE_CMD[@]}" ps "$service" >&2 || true
+            "${PM_COMPOSE_CMD[@]}" logs --tail 100 "$service" >&2 || true
+
+            die "pm-provision-db-local: database service did not become ready: $service" 2
+        fi
+
+        sleep "$wait_seconds"
+    done
+
+    log INFO "pm-provision-db-local: database platform ready" \
+        "service=$service" \
+        "host=$DB_HOST" \
+        "port=$DB_PORT" \
+        "laptop=localhost:$DB_HOST_PORT"
+
+    pm_local_db_register_sqltools
+}
+
+pm_local_db_publish_urls() {
+    local url
+    local_db_build_url \
+        url \
+        "$DB_HOST" \
+        "$DB_PORT" \
+        "$DB_NAME" \
+        "$DB_ADMIN_USER" \
+        "$DB_ADMIN_PASSWORD" \
+        "${DB_SSL_MODE:-disable}"
+
+    env_init_set DB_URL "$url"
+    env_init_set DB_DIRECT_URL "$url"
+    pm_db_publish_generated_contract
+}
+
+# Another local stack owns the database (DB_HOST, e.g. nft-studio-dev-db), as production stacks
+# share one Neon database: this project starts no database container and checks the shared one.
+pm_provision_db_shared() {
+    env_init_set PM_DB_SERVICE ""
+    env_init_set DB_HOST "$PM_DB_SHARED_HOST"
+    env_init_set DB_PORT 5432
+    pm_local_db_publish_urls
+
+    local attempt
+    local max_attempts="${PM_DB_READY_ATTEMPTS:-30}"
+    local wait_seconds="${PM_DB_READY_INTERVAL_SECONDS:-3}"
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        if pm_local_db_shared_exec pg_isready --host localhost --port 5432 --username "$DB_ADMIN_USER" \
+            >/dev/null 2>&1; then
+            log INFO "pm-provision-db-local: shared database ready" \
+                "host=$PM_DB_SHARED_HOST" "database=$DB_NAME" "attempt=$attempt"
+            return 0
+        fi
+        sleep "$wait_seconds"
+    done
+    die "pm-provision-db-local: shared database did not become ready: $PM_DB_SHARED_HOST" 2
+}
+
+# Prints "<compose project> <compose service> <running true|false> <host port>..." for every
+# container's configured port bindings, stopped containers included, so a project that is down
+# keeps its port.
+pm_local_db_port_bindings() {
+    local ids
+    ids="$(docker ps -aq 2>/dev/null)" || return 0
+    [[ -n "$ids" ]] || return 0
+    # shellcheck disable=SC2086
+    docker inspect --format \
+        '{{with index .Config.Labels "com.docker.compose.project"}}{{.}}{{else}}-{{end}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}} {{.State.Running}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostPort}}{{end}}{{end}}' \
+        $ids 2>/dev/null || true
+}
+
+# Exit status 0 when laptop port $1 can be given to this project. Another project's running
+# container always wins; a stopped one only keeps ports this project doesn't already claim.
+pm_local_db_port_free() {
+    local candidate="$1"
+    [[ "$candidate" =~ ^[0-9]+$ ]] && (( candidate >= 1024 && candidate <= 65535 )) || return 1
+    [[ -z "${PM_LOCAL_DB_RUNNING[$candidate]+x}" ]] || return 1
+    [[ -n "${PM_LOCAL_DB_OWN[$candidate]+x}" ]] && return 0
+    [[ -z "${PM_LOCAL_DB_STOPPED[$candidate]+x}" ]] || return 1
+    python3 -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.close()' \
+        "$candidate" 2>/dev/null
+}
+
+# Prints the DB_HOST_PORT recorded in .env.generated by the previous run, if any.
+pm_local_db_previous_host_port() {
+    local file="${ENV_FILE:-}.generated" i
+    local -a pairs=()
+    [[ -s "$file" ]] || return 0
+    # Read into an array first: a while-read loop ends on a failing read, which pm-setup's
+    # error trap treats as a failure.
+    mapfile -d '' pairs < <(env_file_to_kv_nul "$file" 2>/dev/null || true)
+    for ((i = 0; i + 1 < ${#pairs[@]}; i += 2)); do
+        if [[ "${pairs[i]}" == DB_HOST_PORT ]]; then
+            printf '%s\n' "${pairs[i + 1]}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Chooses this project's laptop port for its database, so SQLTools and other desktop tools find
+# the same project on the same port. .env is never written: a DB_HOST_PORT set there by hand is
+# used as-is. Otherwise the port recorded in .env.generated last time is reused, then the port
+# this project's database container already has, then the first free port from
+# PM_LOCAL_DB_HOST_PORT_START (default 5432). The choice is published to .env.generated.
+pm_local_db_assign_host_port() {
+    local project="${STACK:?STACK required}" start="${PM_LOCAL_DB_HOST_PORT_START:-5432}"
+    local name service running ports port chosen=""
+    local -a own_db_ports=()
+    declare -gA PM_LOCAL_DB_RUNNING=() PM_LOCAL_DB_STOPPED=() PM_LOCAL_DB_OWN=()
+
+    while read -r name service running ports; do
+        for port in $ports; do
+            if [[ "$name" == "$project" ]]; then
+                PM_LOCAL_DB_OWN[$port]=1
+                [[ "$service" == "${PM_DB_SERVICE:-db}" ]] && own_db_ports+=("$port")
+            elif [[ "$running" == true ]]; then PM_LOCAL_DB_RUNNING[$port]=1
+            else PM_LOCAL_DB_STOPPED[$port]=1
+            fi
+        done
+    done < <(pm_local_db_port_bindings)
+
+    # A port set by hand in .env is honoured exactly, never moved.
+    if [[ -n "${DB_HOST_PORT:-}" ]]; then
+        pm_local_db_port_free "$DB_HOST_PORT" \
+            || die "pm-provision-db-local: DB_HOST_PORT=$DB_HOST_PORT from .env is in use by another project; choose another or remove it" 2
+        env_init_set DB_HOST_PORT "$DB_HOST_PORT"
+        return 0
+    fi
+
+    local previous
+    previous="$(pm_local_db_previous_host_port)"
+    local -a candidates=()
+    [[ -n "$previous" ]] && candidates+=("$previous")
+    candidates+=("${own_db_ports[@]}")
+    for ((port = start; port < start + 200; port++)); do candidates+=("$port"); done
+
+    for port in "${candidates[@]}"; do
+        if pm_local_db_port_free "$port"; then chosen="$port"; break; fi
+    done
+    [[ -n "$chosen" ]] \
+        || die "pm-provision-db-local: no free laptop port for the database between $start and $((start + 199))" 2
+
+    if [[ -n "$previous" && "$previous" != "$chosen" ]]; then
+        log WARN "pm-provision-db-local: last run's laptop port is now held by another project; moving" \
+            "from=$previous" "to=$chosen"
+    fi
+    env_init_set DB_HOST_PORT "$chosen"
+}
+
+# Adds or updates this project's database in SQLTools (VS Code), named "<STACK> (local)".
+# PM_SQLTOOLS_REGISTER=false turns it off; PM_SQLTOOLS_SAVE_PASSWORD=false makes SQLTools ask
+# for the password instead of storing this local database's admin password in the settings.
+pm_local_db_register_sqltools() {
+    case "${PM_SQLTOOLS_REGISTER:-true}" in
+        0|false|FALSE|no|NO|off|OFF) return 0 ;;
+    esac
+    local password="$DB_ADMIN_PASSWORD"
+    case "${PM_SQLTOOLS_SAVE_PASSWORD:-true}" in
+        0|false|FALSE|no|NO|off|OFF) password="" ;;
+    esac
+    PM_SQLTOOLS_PASSWORD="$password" python3 "${PORTMASON_SHARE}/pm-sqltools-upsert-connection.py" \
+        --name "${STACK} (local)" --port "$DB_HOST_PORT" --database "$DB_NAME" --user "$DB_ADMIN_USER" \
+        || log WARN "pm-provision-db-local: could not add the database to SQLTools; continuing"
+}
+
+main() {
+    pm_provision_db_platform "$@"
+}
+
+main "$@"

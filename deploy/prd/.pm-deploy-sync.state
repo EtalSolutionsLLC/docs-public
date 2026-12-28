@@ -1,0 +1,6 @@
+version=1
+root_hash=fcec220dbcb5ef12ebc1db56e6b8d9c69159207591df0fe9a13a6bef7081991d
+deploy_hash=b5f7b1b7bebed5d73fedd52596f7947f29ab39c48aa7ee31c231917ad76365f2
+recorded_at=2026-12-16T23:04:58Z
+root_dir=/home/davidomer/code/david
+env_dir=/home/davidomer/code/david/deploy/prd

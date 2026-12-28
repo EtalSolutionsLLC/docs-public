@@ -1,0 +1,594 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+pm_adapter_requires_compose() {
+    return 0
+}
+
+declare -ga PM_AZURE_CLI_CMD=()
+declare -g PM_AZURE_CLI_CMD_READY=0
+declare -g PM_AZURE_CLI_USING_WINDOWS=0
+
+pm_azure_bool_enabled() {
+    case "${1:-}" in
+        1|true|TRUE|yes|YES|on|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+pm_azure_windows_cli_path() {
+    local out_var="${1:?output variable required}"
+    local candidate
+    for candidate in \
+        "/mnt/c/Program Files/Microsoft SDKs/Azure/CLI2/wbin/az.cmd" \
+        "/mnt/c/Program Files (x86)/Microsoft SDKs/Azure/CLI2/wbin/az.cmd"
+    do
+        if [[ -f "$candidate" ]]; then
+            printf -v "$out_var" '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+pm_azure_set_windows_cli_cmd() {
+    local path="${1:?Windows Azure CLI path required}"
+    local windows_path="$path"
+    if command -v wslpath >/dev/null 2>&1; then
+        windows_path="$(wslpath -w "$path")"
+    fi
+    have cmd.exe || die "Windows Azure CLI requires cmd.exe to be available from WSL" 2
+    PM_AZURE_CLI_CMD=(cmd.exe /C "$windows_path")
+    PM_AZURE_CLI_USING_WINDOWS=1
+    export PM_AZURE_CLI_USING_WINDOWS
+}
+
+pm_azure_cli_init() {
+    (( PM_AZURE_CLI_CMD_READY == 1 )) && return 0
+
+    local windows_cli=""
+    if [[ -n "${AZURE_CLI_PATH:-}" ]]; then
+        [[ -x "$AZURE_CLI_PATH" || -f "$AZURE_CLI_PATH" ]] \
+            || die "Configured AZURE_CLI_PATH is not available: $AZURE_CLI_PATH" 2
+        PM_AZURE_CLI_CMD=("$AZURE_CLI_PATH")
+    elif pm_azure_bool_enabled "${PM_AZURE_CLI_USE_WINDOWS:-${AZURE_CLI_USE_WINDOWS:-}}"; then
+        pm_azure_windows_cli_path windows_cli \
+            || die "Windows Azure CLI requested, but az.cmd was not found" 2
+        pm_azure_set_windows_cli_cmd "$windows_cli"
+    elif have az; then
+        PM_AZURE_CLI_CMD=(az)
+        PM_AZURE_CLI_USING_WINDOWS=0
+    elif pm_azure_windows_cli_path windows_cli; then
+        pm_azure_set_windows_cli_cmd "$windows_cli"
+    else
+        die "Missing required command: az" 2
+    fi
+
+    PM_AZURE_CLI_CMD_READY=1
+    export PM_AZURE_CLI_CMD_READY
+}
+
+pm_azure_cli() {
+    pm_azure_cli_init
+    if (( PM_AZURE_CLI_USING_WINDOWS == 1 )); then
+        (
+            cd "${PM_AZURE_WINDOWS_WORKDIR:-/mnt/c}" \
+                || die "Windows Azure CLI work directory is unavailable: ${PM_AZURE_WINDOWS_WORKDIR:-/mnt/c}" 2
+            "${PM_AZURE_CLI_CMD[@]}" "$@"
+        )
+    else
+        "${PM_AZURE_CLI_CMD[@]}" "$@"
+    fi
+}
+
+pm_azure_cli_require_account() {
+    local output rc=0 windows_cli=""
+    pm_azure_cli_init
+    output="$(pm_azure_cli account show --only-show-errors 2>&1)" || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    fi
+
+    if (( PM_AZURE_CLI_USING_WINDOWS == 0 )) \
+        && pm_azure_windows_cli_path windows_cli; then
+        log WARN "native Azure CLI is unavailable or blocked; trying Windows Azure CLI" \
+            "windows_cli=$windows_cli"
+        pm_azure_set_windows_cli_cmd "$windows_cli"
+        output="$(pm_azure_cli account show --only-show-errors 2>&1)" || rc=$?
+        if (( rc == 0 )); then
+            return 0
+        fi
+    fi
+
+    printf '%s\n' "$output" >&2
+    die "Azure CLI is not logged in or has no active subscription" 2
+}
+
+# pm_azure_ensure_config_manager() {
+#         # shellcheck disable=SC1090
+#     fi
+#     if [[ "${PM_CONFIG_MANAGER_PREPARED:-0}" != 1 ]]; then
+#     fi
+# }
+
+# Output helpers use prefixed locals so a caller's output variable name (for
+# example "value") is never shadowed by the helper's own locals.
+pm_azure_slug() {
+    local __pm_slug_out="${1:?output variable required}"
+    local __pm_slug_value="${2-}"
+    __pm_slug_value="${__pm_slug_value,,}"
+    __pm_slug_value="${__pm_slug_value//_/-}"
+    __pm_slug_value="$(printf '%s' "$__pm_slug_value" | sed 's/[^a-z0-9-]/-/g; s/-\{2,\}/-/g; s/^-//; s/-$//')"
+    printf -v "$__pm_slug_out" '%s' "$__pm_slug_value"
+}
+
+pm_azure_alnum() {
+    local __pm_alnum_out="${1:?output variable required}"
+    local __pm_alnum_value="${2-}"
+    __pm_alnum_value="${__pm_alnum_value,,}"
+    __pm_alnum_value="$(printf '%s' "$__pm_alnum_value" | sed 's/[^a-z0-9]//g')"
+    printf -v "$__pm_alnum_out" '%s' "$__pm_alnum_value"
+}
+
+pm_azure_hash() {
+    local __pm_hash_out="${1:?output variable required}"
+    local __pm_hash_digest
+    __pm_hash_digest="$(printf '%s' "${2-}" | sha256sum | awk '{print substr($1,1,10)}')"
+    printf -v "$__pm_hash_out" '%s' "$__pm_hash_digest"
+}
+
+pm_azure_defaults() {
+    local base slug alnum hash
+    base="${STACK:-${APP_SLUG:-portmason}}"
+    pm_azure_slug slug "$base"
+    [[ -n "$slug" ]] || slug="portmason"
+    [[ "$slug" =~ ^[a-z] ]] || slug="p-${slug}"
+    pm_azure_alnum alnum "$base"
+    [[ -n "$alnum" ]] || alnum="portmason"
+    [[ "$alnum" =~ ^[a-z] ]] || alnum="p${alnum}"
+    pm_azure_hash hash "${DEPLOYMENT_ID:-$base}"
+
+    env_init_set AZURE_LOCATION "${AZURE_LOCATION:-${PLATFORM_REGION:-${REGION:-westus}}}"
+    env_init_set PLATFORM_REGION "${PLATFORM_REGION:-$AZURE_LOCATION}"
+    env_init_set AZURE_RESOURCE_GROUP "${AZURE_RESOURCE_GROUP:-${DEPLOYMENT_ID:-$slug}}"
+    env_init_set AZURE_CONTAINER_ENV "${AZURE_CONTAINER_ENV:-${slug}-aca}"
+    env_init_set AZURE_LOG_ANALYTICS_NAME "${AZURE_LOG_ANALYTICS_NAME:-${slug}-logs}"
+    env_init_set AZURE_ACR_NAME "${AZURE_ACR_NAME:-${alnum}${hash}}"
+    AZURE_ACR_NAME="${AZURE_ACR_NAME:0:50}"
+    if ((${#AZURE_ACR_NAME} < 5)); then
+        AZURE_ACR_NAME="${AZURE_ACR_NAME}acr01"
+        AZURE_ACR_NAME="${AZURE_ACR_NAME:0:50}"
+    fi
+    export AZURE_ACR_NAME
+
+    env_init_set AZURE_KEYVAULT_NAME "${AZURE_KEYVAULT_NAME:-${slug}-kv}"
+    AZURE_KEYVAULT_NAME="${AZURE_KEYVAULT_NAME:0:24}"
+    AZURE_KEYVAULT_NAME="${AZURE_KEYVAULT_NAME%-}"
+    [[ ${#AZURE_KEYVAULT_NAME} -ge 3 ]] || AZURE_KEYVAULT_NAME="${AZURE_KEYVAULT_NAME}kv1"
+    export AZURE_KEYVAULT_NAME
+
+    env_init_set AZURE_IDENTITY_NAME "${AZURE_IDENTITY_NAME:-${slug}-aca-id}"
+    env_init_set AZURE_SERVICE_BUS_NAMESPACE "${AZURE_SERVICE_BUS_NAMESPACE:-${slug}-sb-${hash:0:6}}"
+    env_init_set AZURE_ACR_SKU "${AZURE_ACR_SKU:-Basic}"
+    env_init_set AZURE_SERVICE_BUS_SKU "${AZURE_SERVICE_BUS_SKU:-Basic}"
+}
+
+pm_azure_bicep_root() {
+    local out_var="${1:?output variable required}"
+    local root="${PORTMASON_SHARE}/share/azure"
+    [[ -d "$root" ]] || die "Azure Bicep assets are unavailable: $root" 2
+    printf -v "$out_var" '%s' "$root"
+}
+
+pm_azure_current_principal() {
+    local id_out="${1:?principal id output variable required}"
+    local type_out="${2:?principal type output variable required}"
+    local principal_id="${AZURE_DEPLOYMENT_PRINCIPAL_ID:-}"
+    local principal_type="${AZURE_DEPLOYMENT_PRINCIPAL_TYPE:-}"
+    local account_type account_name
+
+    if [[ -n "$principal_id" && -n "$principal_type" ]]; then
+        printf -v "$id_out" '%s' "$principal_id"
+        printf -v "$type_out" '%s' "$principal_type"
+        return 0
+    fi
+
+    account_type="$(pm_azure_cli account show --query user.type -o tsv --only-show-errors)"
+    account_name="$(pm_azure_cli account show --query user.name -o tsv --only-show-errors)"
+    case "$account_type" in
+        user)
+            principal_id="$(pm_azure_cli ad signed-in-user show --query id -o tsv --only-show-errors)"
+            principal_type="User"
+            ;;
+        servicePrincipal)
+            principal_id="$(pm_azure_cli ad sp show --id "$account_name" --query id -o tsv --only-show-errors)"
+            principal_type="ServicePrincipal"
+            ;;
+        *)
+            die "Unsupported Azure deployment principal type: ${account_type:-<unset>}" 2
+            ;;
+    esac
+    [[ -n "$principal_id" ]] || die "Unable to resolve Azure deployment principal object ID" 2
+    env_init_set AZURE_DEPLOYMENT_PRINCIPAL_ID "$principal_id"
+    env_init_set AZURE_DEPLOYMENT_PRINCIPAL_TYPE "$principal_type"
+    printf -v "$id_out" '%s' "$principal_id"
+    printf -v "$type_out" '%s' "$principal_type"
+}
+
+pm_azure_deployment_name() {
+    local out_var="${1:?output variable required}"
+    local phase="${2:?deployment phase required}"
+    local value=""
+    pm_azure_slug value "${STACK:-portmason}-${phase}-${BUILD_NUMBER:-0}"
+    printf -v "$out_var" '%s' "${value:0:64}"
+}
+
+resource_name() {
+    local out_var="${1:?output variable required}"
+    local service="${2:?service required}"
+    local value=""
+    pm_compose_resource_key service "$service"
+    pm_azure_slug value "${STACK:?STACK required}-${service}"
+    [[ "$value" =~ ^[a-z] ]] || value="p-${value}"
+    printf -v "$out_var" '%s' "${value:0:32}"
+}
+
+# A five-field cron (as in SCHEDULE_<NAME>="<cron>|<command>") in the schedule's IANA time zone, as
+# a Logic Apps Recurrence (JSON): every N minutes when it is one, else the days, hours and minutes it
+# names. Logic Apps can't restrict months, or both day of month and day of week, and wants a Windows
+# time zone name; anything it can't express exactly is refused rather than approximated.
+pm_schedule_expression() {
+    local out_var="${1:?output variable required}"
+    local pm_expression
+    pm_expression="$(python3 - "${2:?cron required}" "${3:-Etc/UTC}" <<'PY'
+import json, sys
+spec, zone = sys.argv[1].strip(), sys.argv[2].strip() or 'Etc/UTC'
+macros = {'@hourly': '0 * * * *', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@weekly': '0 0 * * 0',
+          '@monthly': '0 0 1 * *'}
+spec = macros.get(spec, spec)
+fields = spec.split()
+if len(fields) != 5:
+    sys.exit(f'not a five-field cron: {sys.argv[1]!r}')
+minute, hour, dom, month, dow = fields
+WINDOWS = {
+    'Etc/UTC': 'UTC', 'UTC': 'UTC', 'Etc/GMT': 'UTC',
+    'America/Los_Angeles': 'Pacific Standard Time', 'America/Denver': 'Mountain Standard Time',
+    'America/Phoenix': 'US Mountain Standard Time', 'America/Chicago': 'Central Standard Time',
+    'America/New_York': 'Eastern Standard Time', 'America/Anchorage': 'Alaskan Standard Time',
+    'Pacific/Honolulu': 'Hawaiian Standard Time', 'America/Toronto': 'Eastern Standard Time',
+    'America/Vancouver': 'Pacific Standard Time', 'Europe/London': 'GMT Standard Time',
+    'Europe/Dublin': 'GMT Standard Time', 'Europe/Paris': 'Romance Standard Time',
+    'Europe/Madrid': 'Romance Standard Time', 'Europe/Berlin': 'W. Europe Standard Time',
+    'Europe/Amsterdam': 'W. Europe Standard Time', 'Europe/Rome': 'W. Europe Standard Time',
+    'Asia/Tokyo': 'Tokyo Standard Time', 'Australia/Sydney': 'AUS Eastern Standard Time',
+    }
+if zone not in WINDOWS:
+    sys.exit(f'no Windows time zone is known for {zone!r}')
+DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+NAMES = {d[:3].lower(): i for i, d in enumerate(DAYS)}
+def values(field, low, high, names=None):
+    out = set()
+    for part in field.split(','):
+        base, _, step = part.partition('/')
+        step = int(step) if step else 1
+        if base == '*':
+            start, end = low, high
+        elif '-' in base:
+            a, b = base.split('-', 1)
+            start, end = int(names.get(a.lower(), a) if names else a), int(names.get(b.lower(), b) if names else b)
+        else:
+            start = int(names.get(base.lower(), base) if names else base)
+            end = high if step > 1 else start
+        if start < low or end > high or start > end or step < 1:
+            raise ValueError(part)
+        out.update(range(start, end + 1, step))
+    return sorted(out)
+try:
+    if month != '*':
+        sys.exit(f'Logic Apps cannot restrict months: {sys.argv[1]!r}')
+    if dom != '*' and dow != '*':
+        sys.exit(f'Logic Apps cannot restrict both day of month and day of week: {sys.argv[1]!r}')
+    recurrence = {'interval': 1, 'startTime': '2026-01-01T00:00:00', 'timeZone': WINDOWS[zone]}
+    every = 1 if minute == '*' else (int(minute[2:]) if minute.startswith('*/') and minute[2:].isdigit() else 0)
+    if every and 60 % every == 0 and hour == dom == dow == '*':
+        recurrence.update(frequency='Minute', interval=every)
+    else:
+        schedule = {'hours': values(hour, 0, 23), 'minutes': values(minute, 0, 59)}
+        if dow != '*':
+            schedule['weekDays'] = [DAYS[d % 7] for d in sorted({d % 7 for d in values(dow, 0, 7, NAMES)})]
+            recurrence['frequency'] = 'Week'
+        elif dom != '*':
+            schedule['monthDays'] = values(dom, 1, 31)
+            recurrence['frequency'] = 'Month'
+        else:
+            recurrence['frequency'] = 'Day'
+        recurrence['schedule'] = schedule
+except ValueError as error:
+    sys.exit(f'cannot read cron field {error}: {sys.argv[1]!r}')
+print(json.dumps(recurrence, separators=(',', ':')))
+PY
+)" || { die "Cannot express this schedule as a Logic Apps recurrence: ${2} (${3:-Etc/UTC})" 2; return 2; }
+    printf -v "$out_var" '%s' "$pm_expression"
+}
+
+compose_image_for_service() {
+    local out_var="${1:?output variable required}"
+    local service="${2:?service required}"
+    local configured_image="${3:-}"
+    local image="$configured_image"
+    [[ -n "$image" ]] || image="${STACK}-${service}:latest"
+    printf -v "$out_var" '%s' "$image"
+}
+
+pm_azure_kv_secret_name_for_key() {
+    local out_var="${1:?output variable required}"
+    local key="${2:?key required}"
+    local base value
+    pm_azure_slug base "${STACK:-portmason}-${key}"
+    [[ -n "$base" ]] || base="portmason-secret"
+    value="${base:0:127}"
+    value="${value%-}"
+    printf -v "$out_var" '%s' "$value"
+}
+
+pm_azure_container_secret_name_for_key() {
+    local out_var="${1:?output variable required}"
+    local key="${2:?key required}"
+    local hash base value
+    pm_azure_hash hash "$key"
+    pm_azure_slug base "$key"
+    base="${base:0:8}"
+    value="s-${hash:0:10}"
+    [[ -n "$base" ]] && value="${value}-${base}"
+    printf -v "$out_var" '%s' "${value:0:20}"
+}
+
+pm_azure_secret_override_uri() {
+    local out_var="${1:?output variable required}"
+    local key="${2:?key required}"
+    local line ref path secret=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" && "$line" == *"|"* ]] || continue
+        ref="${line%%|*}"
+        path="${line#*|}"
+        [[ "$ref" == "$key" ]] || continue
+        path="${path#azure:}"
+        path="${path#keyvault:}"
+        if [[ "$path" == https://* ]]; then
+            printf -v "$out_var" '%s' "$path"
+            return 0
+        fi
+        secret="${path##*/}"
+        [[ -n "$secret" ]] || return 1
+        printf -v "$out_var" 'https://%s.vault.azure.net/secrets/%s' \
+            "${AZURE_KEYVAULT_NAME:?AZURE_KEYVAULT_NAME required}" "$secret"
+        return 0
+    done <<<"${SECRET_PATHS:-}"
+    return 1
+}
+
+pm_azure_secret_uri_for_key() {
+    local out_var="${1:?output variable required}"
+    local key="${2:?key required}"
+    local secret
+    if pm_azure_secret_override_uri "$out_var" "$key"; then
+        return 0
+    fi
+    pm_azure_kv_secret_name_for_key secret "$key"
+    printf -v "$out_var" 'https://%s.vault.azure.net/secrets/%s' \
+        "${AZURE_KEYVAULT_NAME:?AZURE_KEYVAULT_NAME required}" "$secret"
+}
+
+
+pm_azure_sync_secret_value() {
+    local key="${1:?key required}"
+    local value="${2-}"
+    local secret attempt rc=0 error_file error_text
+    local max_attempts="${AZURE_RBAC_MAX_ATTEMPTS:-12}"
+    local retry_seconds="${AZURE_RBAC_RETRY_SECONDS:-10}"
+
+    if [[ -z "$value" ]]; then
+        log INFO \
+            "pm-azure-secrets: using existing externally managed secret" \
+            "key=$key"
+        return 0
+    fi
+
+    pm_azure_kv_secret_name_for_key secret "$key"
+    error_file="$(mktemp)"
+    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+        : > "$error_file"
+        rc=0
+        pm_azure_cli keyvault secret set \
+            --vault-name "$AZURE_KEYVAULT_NAME" \
+            --name "$secret" \
+            --value "$value" \
+            --only-show-errors >/dev/null 2>"$error_file" || rc=$?
+        if (( rc == 0 )); then
+            rm -f -- "$error_file"
+            log INFO "pm-azure-secrets: Key Vault secret synchronized" \
+                "key=$key" "vault=$AZURE_KEYVAULT_NAME" "secret=$secret"
+            return 0
+        fi
+        error_text="$(tr '\n' ' ' < "$error_file")"
+        if [[ "$error_text" != *ForbiddenByRbac* || "$attempt" -ge "$max_attempts" ]]; then
+            rm -f -- "$error_file"
+            die "Key Vault secret synchronization failed key=$key vault=$AZURE_KEYVAULT_NAME secret=$secret attempts=$attempt azure_error=$error_text" "$rc"
+        fi
+        log WARN "waiting for Key Vault RBAC propagation" \
+            "key=$key" "attempt=$attempt" "max_attempts=$max_attempts" \
+            "retry_seconds=$retry_seconds"
+        sleep "$retry_seconds"
+    done
+    rm -f -- "$error_file"
+    return "$rc"
+}
+
+# pm_azure_sync_secret_value() {
+#     local key="${1:?key required}"
+#     local value="${2-}"
+#     local secret
+#     if [[ -z "$value" ]]; then
+#         log INFO "pm-azure-secrets: using existing externally managed secret" "key=$key"
+#         return 0
+#     fi
+#     pm_azure_kv_secret_name_for_key secret "$key"
+#     log INFO "pm-azure-secrets: setting Key Vault secret" \
+#         "key=$key" "vault=$AZURE_KEYVAULT_NAME" "secret=$secret"
+#     pm_azure_cli keyvault secret set \
+#         --vault-name "$AZURE_KEYVAULT_NAME" \
+#         --name "$secret" \
+#         --value "$value" \
+#         --only-show-errors >/dev/null
+# }
+
+# Runtime configuration follows the GCP pattern: the whole Portmason SOPS
+# environment is decrypted at deploy time and supplied as plain container
+# environment variables. Values travel only through stdin and memory, and the
+# deployment parameters that carry them are SOPS-encrypted at rest.
+
+# Resolve runtime queue settings in the caller's shell, before deployment is run.
+ensure_queue_vars() {
+    # The bootstrap passes "queue" to mean this deployment's queue-consuming worker.
+    local service="${1:-queue}" worker queue
+    pm_compose_load_model || return
+    pm_compose_queue_worker_service worker
+    [[ -n "$worker" ]] || return 0
+    [[ "$service" != queue ]] || service="$worker"
+    queue="$(jq -r --arg service "$service" '
+      .[] | select(.service == $service)
+      | if (.queue_consume // "") != "" then .queue_consume
+        else .queue_publish // empty end' <<<"${PROJECT_SERVICES:-[]}")"
+    [[ -n "$queue" ]] || return 0
+    [[ -n "${AZURE_SERVICE_BUS_NAMESPACE:-}" ]] || pm_azure_defaults
+    pm_compose_resource_key queue "$queue"
+    env_init_set PM_QUEUE_PROVIDER service-bus
+    env_init_set PM_QUEUE_NAMESPACE "${AZURE_SERVICE_BUS_NAMESPACE:-}"
+    env_init_set PM_QUEUE_NAME "$queue"
+    env_init_set PM_IDENTITY_CLIENT_ID "${AZURE_IDENTITY_CLIENT_ID:-}"
+}
+
+pm_azure_service_env_json() {
+    local service="${1:?service required}"
+    local env_json queue_name queue_delivery
+
+    env_json="$(
+        set -o pipefail
+        pm_portmason_all_env_kv_nul |
+            python3 -c '
+import json, sys
+parts = sys.stdin.buffer.read().split(b"\0")
+if parts[-1:] == [b""]:
+    parts.pop()
+if not parts or len(parts) % 2:
+    raise SystemExit("Invalid or empty environment stream")
+json.dump([
+    {"name": parts[i].decode(), "value": parts[i + 1].decode()}
+    for i in range(0, len(parts), 2)
+    if not parts[i].decode().startswith("CONTAINER_APP_")
+], sys.stdout)
+'
+    )" || die "Unable to build Azure runtime environment from SOPS env: $service" 2
+
+    # Container Apps ships stdout/stderr to Log Analytics and container files
+    # are ephemeral, so file logging defaults off unless the project sets it.
+    env_json="$(jq -c '
+        if any(.[]; .name == "PM_LOG_TO_FILE") then .
+        else . + [{name:"PM_LOG_TO_FILE",value:"false"}] end' <<<"$env_json")"
+
+    # A scheduler service lists its schedules as SCHEDULE_<NAME>="<cron>|<command>" in its own
+    # Compose environment, as local Compose passes them. The container env above comes from the
+    # project's .env only, so carry this service's SCHEDULE_* entries over (and only those: other
+    # Compose environment values can be local-only, such as a db hostname).
+    env_json="$(jq -c --arg service "$service" --argjson services "${PROJECT_SERVICES:-[]}" '
+        ([$services[] | select(.service == $service) | (.environment // {})
+          | if type == "array"
+            then map(tostring | select(contains("=")) | {key: split("=")[0], value: (split("=")[1:] | join("="))})
+            else to_entries end
+          | .[] | select(.key | startswith("SCHEDULE_")) | {name: .key, value: (.value | tostring)}]) as $schedules
+        | [.[] | .name as $name | select(all($schedules[]; .name != $name))] + $schedules' <<<"$env_json")"
+
+    # A service that consumes the queue (the worker) or publishes to it (a scheduler, or a web app
+    # that queues work). The roles are "" when unset, and jq's // treats "" as a value, so test
+    # each one explicitly: with `.queue_consume // .queue_publish` a publisher got nothing.
+    queue_name="$(jq -r --arg service "$service" \
+        '.[] | select(.service == $service)
+         | if (.queue_consume // "") != "" then .queue_consume
+           elif (.queue_publish // "") != "" then .queue_publish
+           else empty end' \
+        <<<"${PROJECT_SERVICES:-[]}")"
+    if [[ -n "$queue_name" ]]; then
+        queue_delivery="$(jq -r --arg queue "$queue_name" \
+            '.[] | select(.service == $queue) | .queue_delivery // empty' \
+            <<<"${PROJECT_SERVICES:-[]}")"
+        ensure_queue_vars "$service" || return
+        # The Service Bus queue is named for the queue service's stable resource key, not its Compose key.
+        pm_compose_resource_key queue_name "$queue_name"
+        env_json="$(jq -c \
+            --arg namespace "$PM_QUEUE_NAMESPACE" \
+            --arg queue "$PM_QUEUE_NAME" \
+            --arg client "$PM_IDENTITY_CLIENT_ID" \
+            --argjson scheduled "$([[ ",$queue_delivery," == *,scheduled,* ]] && echo true || echo false)" '
+            . + [
+              {name:"PM_QUEUE_PROVIDER",value:"service-bus"},
+              {name:"PM_QUEUE_NAMESPACE",value:$namespace},
+              {name:"PM_QUEUE_NAME",value:$queue},
+              {name:"PM_IDENTITY_CLIENT_ID",value:$client}
+            ] + (if $scheduled then [
+              {name:"PM_SCHEDULED_WORK_PROVIDER",value:"service-bus"},
+              {name:"PM_SCHEDULED_WORK_NAMESPACE",value:$namespace},
+              {name:"PM_SCHEDULED_WORK_QUEUE",value:$queue}
+            ] else [] end)' <<<"$env_json")"
+    fi
+
+
+    printf '%s\n' "$env_json"
+}
+
+# Run an Azure CLI command whose arguments reference SOPS-encrypted files as
+# pm-encrypted:<path>; plaintext is supplied through memory only.
+pm_azure_cli_encrypted() {
+    pm_azure_cli_init
+    (( PM_AZURE_CLI_USING_WINDOWS == 0 )) \
+        || die "Encrypted Azure deployment parameters require the native Linux Azure CLI (az); the Windows CLI cannot read in-memory handoff files" 2
+    python3 "${PORTMASON_SHARE}/pm-encrypted-arg-handoff.py" -- "${PM_AZURE_CLI_CMD[@]}" "$@"
+}
+
+pm_azure_service_command_json() {
+    local service="${1:?service required}"
+    jq -c --arg service "$service" '
+        .[] | select(.service == $service) |
+        if (.run_command // "") != "" then [.run_command]
+        elif (.entrypoint | type) == "array" then .entrypoint
+        elif (.entrypoint | type) == "string" and .entrypoint != "" then [.entrypoint]
+        else [] end
+    ' <<<"${PROJECT_SERVICES:-[]}"
+}
+
+pm_azure_service_args_json() {
+    local service="${1:?service required}"
+    jq -c --arg service "$service" '
+        .[] | select(.service == $service) |
+        if (.run_args // "") != "" then [ .run_args ]
+        elif (.command | type) == "array" then .command
+        elif (.command | type) == "string" and .command != "" then [ .command ]
+        else [] end
+    ' <<<"${PROJECT_SERVICES:-[]}"
+}
+
+pm_azure_acr_login_server() {
+    local out_var="${1:?output variable required}"
+    local value="${AZURE_ACR_LOGIN_SERVER:-}"
+    if [[ -z "$value" ]]; then
+        value="$(pm_azure_cli acr show \
+            --resource-group "${AZURE_RESOURCE_GROUP:?AZURE_RESOURCE_GROUP required}" \
+            --name "${AZURE_ACR_NAME:?AZURE_ACR_NAME required}" \
+            --query loginServer -o tsv --only-show-errors)"
+    fi
+    [[ -n "$value" ]] || die "Unable to resolve Azure Container Registry login server" 2
+    env_init_set AZURE_ACR_LOGIN_SERVER "$value"
+    printf -v "$out_var" '%s' "$value"
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)}"
+
+case "${1:-}" in
+  '')        mode=publish ;;
+  --dry-run) mode=preview ;;
+  *)         printf 'Usage: %s [--dry-run]\n' "$0" >&2; exit 2 ;;
+esac
+
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+foundation="${PORTMASON_SHARE}/foundations/multisaas/node"
+registry="https://registry.npmjs.org"
+
+cd -- "$foundation"
+
+test -f package.json || {
+  printf 'Missing package.json in %s\n' "$foundation" >&2
+  exit 1
+}
+
+package="$(node -p "require('./package.json').name")"
+version="$(node -p "require('./package.json').version")"
+
+test "$package" = '@solutionsetal.com/multisaas-foundation' || {
+  printf 'Unexpected foundation package name: %s\n' "$package" >&2
+  exit 1
+}
+
+node -e '
+  const pkg = require("./package.json");
+
+  if (pkg.private === true) {
+    console.error("Remove \"private\": true from package.json before publishing.");
+    process.exit(1);
+  }
+
+  if (!pkg.name.startsWith("@solutionsetal.com/")) {
+    console.error("Package name must be under the @solutionsetal.com scope.");
+    process.exit(1);
+  }
+'
+
+printf 'Verifying npm authentication...\n'
+
+npm whoami >/dev/null || {
+  printf 'Not logged into npmjs.org. Run: npm login\n' >&2
+  exit 1
+}
+
+if [[ "$mode" == preview ]]; then
+  printf 'Previewing %s@%s for %s\n' "$package" "$version" "$registry"
+  npm publish \
+    --dry-run \
+    --ignore-scripts \
+    --registry="$registry" \
+    --access=public
+  exit 0
+fi
+
+if npm view "${package}@${version}" version --registry="$registry" --prefer-online 2>/dev/null | grep -qx "$version"; then
+  printf '%s@%s is already published; nothing to do.\n' "$package" "$version"
+  exit 0
+fi
+
+printf 'Publishing %s@%s to %s\n' "$package" "$version" "$registry"
+
+npm publish \
+  --ignore-scripts \
+  --registry="$registry" \
+  --access=public
+
+printf '\nPublished %s@%s\n' "$package" "$version"

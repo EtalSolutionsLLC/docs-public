@@ -1,0 +1,81 @@
+{
+  "format": 1,
+  "migrations": {
+    "foundation:multisaas:001_core.sql": {
+      "file": "foundations/multisaas/node/sql/001_core.sql",
+      "sha256": "a340e9109baaf25bffcb028630117993ede09e353f78684546a4d79d176e19ff",
+      "legacy": [
+        {
+          "version": "001_foundation_core.sql",
+          "sha256": "e5e2a8cf1375bb141f174102e99cf520725eeea29a45b0a5b0927eddcc31966d"
+        },
+        {
+          "version": "009_foundation_core.sql",
+          "sha256": "59e4a51c62ff108bd56c28abf17df623a0d0e3720fa6854f4ae32701b3aabc3c"
+        }
+      ]
+    },
+    "foundation:multisaas:002_passkeys.sql": {
+      "file": "foundations/multisaas/node/sql/002_passkeys.sql",
+      "sha256": "df233b3eec43c196b926534a2f25bc6eead6c45b634c640edbfe1234fbcf1a58",
+      "legacy": [
+        {
+          "version": "002_foundation_passkeys.sql",
+          "sha256": "6600d00688f9b3173349ecc8497de457667bb9245140f5208ecb56c6cbcac5a7"
+        },
+        {
+          "version": "011_foundation_passkeys.sql",
+          "sha256": "8a7555c0ac5bb306e173845871f7b5ceae1b2a98363d9c71160de22e22a6b888"
+        }
+      ]
+    },
+    "foundation:multisaas:003_invitations.sql": {
+      "file": "foundations/multisaas/node/sql/003_invitations.sql",
+      "sha256": "cdb6af1f9eb802cc5b2543c78d78d3a6f35f06994d4c24120d42414a33477fae",
+      "legacy": [
+        {
+          "version": "003_foundation_invitations.sql",
+          "sha256": "1cffdf70e49cfc0cd62435da27ce06892147e56e62cad6f79d16ba41348d61c0"
+        },
+        {
+          "version": "012_foundation_invitations.sql",
+          "sha256": "926982f0cf1a6e9b0a06071aabe1846811bbfbf6b51a4a92cadb51b493571e48"
+        }
+      ]
+    },
+    "foundation:multisaas:004_account_security.sql": {
+      "file": "foundations/multisaas/node/sql/004_account_security.sql",
+      "sha256": "57b3045d7dc4ed6d77883c46ec95fcf902acbd6d8732ea0c1f3b66c76e5b2a1f",
+      "legacy": [
+        {
+          "version": "004_foundation_account_security.sql",
+          "sha256": "2cbfea91bf3efea7fab471189035cd41a5774f52d18c1055984ab4225f74f839"
+        },
+        {
+          "version": "013_foundation_account_security.sql",
+          "sha256": "a9c64e5af4e347452c8c4d8295a2d1de56feaed9b7e606833e685537a18b36c7"
+        }
+      ]
+    },
+    "foundation:multisaas:005_passkey_names.sql": {
+      "file": "foundations/multisaas/node/sql/005_passkey_names.sql",
+      "sha256": "937b9166c6892ccd515eb2af31e41292bb89a9b5777ce909f297495252c0dadb",
+      "legacy": [
+        {
+          "version": "043_foundation_passkey_names.sql",
+          "sha256": "b6835f3128b850eda8083e7eb783b4817e0c68b95258f7aa1b5332d2fc57f7f7"
+        }
+      ]
+    },
+    "foundation:multisaas:006_task_locks.sql": {
+      "file": "foundations/multisaas/node/sql/006_task_locks.sql",
+      "sha256": "eb7c7dda1b425a20cf20e0a7ca1c20789aae46b9370ebe291abe7929b384ea04",
+      "legacy": [
+        {
+          "version": "049_foundation_task_locks.sql",
+          "sha256": "eb7c7dda1b425a20cf20e0a7ca1c20789aae46b9370ebe291abe7929b384ea04"
+        }
+      ]
+    }
+  }
+}

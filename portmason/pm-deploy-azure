@@ -1,0 +1,350 @@
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+pm_azure_build_service_image() {
+    local service="${1:?service required}"
+    local has_build="${2:-false}"
+    if [[ "$has_build" == "true" ]]; then
+        log INFO "building Compose service image" "service=$service"
+        "${PM_COMPOSE_CMD[@]}" build "$service"
+    fi
+}
+
+pm_azure_publish_service_image() {
+    local service="${1:?service required}"
+    local source_image="${2:?source image required}"
+    local out_var="${3:?output variable required}"
+    local resource login_server tag target digest
+
+    resource_name resource "$service"
+    pm_azure_acr_login_server login_server
+    tag="${PM_IMAGE_TAG:-${BUILD_NUMBER:-$(date -u +%Y%m%d-%H%M%S)}}"
+    target="${login_server}/${resource}:${tag}"
+
+    docker image inspect "$source_image" >/dev/null 2>&1 \
+        || die "Compose service image is not available locally: $source_image" 2
+    docker tag "$source_image" "$target"
+    log INFO "pushing service image to Azure Container Registry" \
+        "service=$service" "image=$target"
+    docker push "$target" >/dev/null
+
+    digest="$(pm_azure_cli acr repository show \
+        --name "$AZURE_ACR_NAME" \
+        --image "${resource}:${tag}" \
+        --query digest \
+        -o tsv \
+        --only-show-errors)"
+    [[ -n "$digest" ]] || die "Unable to resolve immutable ACR digest for $target" 2
+    printf -v "$out_var" '%s' "${login_server}/${resource}@${digest}"
+}
+
+# The web service's custom domain, declared on every deploy so a deploy never drops it.
+# AZURE_CUSTOM_DOMAIN_CERTIFICATE names a certificate already uploaded to the Container Apps
+# environment (for an app behind Cloudflare's proxy, a Cloudflare Origin certificate: Azure can't
+# issue or renew a managed one there). The domain is AZURE_CUSTOM_DOMAIN, else APP_HOST. No
+# certificate configured: no custom domain, only Azure's default address.
+pm_azure_custom_domains_json() {
+    local certificate="${AZURE_CUSTOM_DOMAIN_CERTIFICATE:-}"
+    local domain="${AZURE_CUSTOM_DOMAIN:-${APP_HOST:-}}"
+    if [[ -z "$certificate" ]]; then
+        printf '[]'
+        return 0
+    fi
+    [[ -n "$domain" && "$domain" != *'$'* ]] \
+        || die "AZURE_CUSTOM_DOMAIN_CERTIFICATE is set but the custom domain is unresolved: '${domain}' (set AZURE_CUSTOM_DOMAIN or APP_HOST)" 2
+    jq -cn \
+        --arg name "$domain" \
+        --arg certificateId "${AZURE_CONTAINER_ENV_ID:?AZURE_CONTAINER_ENV_ID required}/certificates/${certificate}" \
+        '[{name:$name, certificateId:$certificateId, bindingType:"SniEnabled"}]'
+}
+
+pm_azure_service_model_json() {
+    local service="${1:?service required}"
+    local role="${2:?role required}"
+    local image="${3:?image required}"
+    local resource env_json command_json args_json schedule target_port
+    local external_ingress=false min_replicas=1 max_replicas=1 custom_domains_json='[]' scale_queue=""
+
+    resource_name resource "$service"
+    env_json="$(pm_azure_service_env_json "$service")"
+    command_json="$(pm_azure_service_command_json "$service")"
+    args_json="$(pm_azure_service_args_json "$service")"
+    schedule="$(jq -r --arg service "$service" \
+        '.[] | select(.service == $service) | .schedule_cron // empty' \
+        <<<"${PROJECT_SERVICES:-[]}")"
+    target_port="$(jq -r --arg service "$service" --arg fallback "${PORT:-8080}" '
+        .[] | select(.service == $service) |
+        (.target_port // .port // ($fallback | tonumber))
+    ' <<<"${PROJECT_SERVICES:-[]}")"
+
+    # Container Apps does not inject PORT; make the app listen where ingress points.
+    env_json="$(jq -c --arg port "$target_port" '
+        if any(.[]; .name == "PORT") then . else . + [{name:"PORT",value:$port}] end' <<<"$env_json")"
+
+    case "$role" in
+        web|app)
+            external_ingress=true
+            custom_domains_json="$(pm_azure_custom_domains_json)"
+            min_replicas="${AZURE_APP_MIN_REPLICAS:-1}"
+            max_replicas="${AZURE_APP_MAX_REPLICAS:-3}"
+            ;;
+        worker)
+            # A worker that consumes a Service Bus queue scales on it (0.19.0 queue standard): no
+            # replicas while the queue is empty, started when a message arrives (application.bicep).
+            scale_queue="$(jq -r --arg service "$service" '.[] | select(.service == $service) | .queue_consume // empty' <<<"${PROJECT_SERVICES:-[]}")"
+            min_replicas="${AZURE_WORKER_MIN_REPLICAS:-$([[ -n "$scale_queue" ]] && echo 0 || echo 1)}"
+            max_replicas="${AZURE_WORKER_MAX_REPLICAS:-${PM_WORKER_MAX_INSTANCES:-3}}"
+            ;;
+        jobs)
+            min_replicas=0
+            max_replicas=0
+            ;;
+    esac
+
+    jq -cn \
+        --arg name "$resource" \
+        --arg sourceService "$service" \
+        --arg role "$role" \
+        --arg image "$image" \
+        --arg schedule "$schedule" \
+        --arg scaleQueue "$scale_queue" \
+        --argjson targetPort "$target_port" \
+        --argjson externalIngress "$external_ingress" \
+        --argjson customDomains "$custom_domains_json" \
+        --argjson minReplicas "$min_replicas" \
+        --argjson maxReplicas "$max_replicas" \
+        --argjson cpu "${AZURE_CONTAINER_CPU:-0.5}" \
+        --arg memory "${AZURE_CONTAINER_MEMORY:-1Gi}" \
+        --argjson env "$env_json" \
+        --argjson command "$command_json" \
+        --argjson args "$args_json" \
+        '{
+          name:$name,
+          sourceService:$sourceService,
+          role:$role,
+          image:$image,
+          targetPort:$targetPort,
+          externalIngress:$externalIngress,
+          customDomains:$customDomains,
+          minReplicas:$minReplicas,
+          maxReplicas:$maxReplicas,
+          cpu:$cpu,
+          memory:$memory,
+          env:$env,
+          command:$command,
+          args:$args,
+          schedule:$schedule,
+          scaleQueue:$scaleQueue
+        }'
+}
+
+# The Compose scheduler's SCHEDULE_* entries as Logic Apps for application.bicep: one per task, on
+# its cron translated to a Logic Apps recurrence, sending { kind, task } to the queue the worker
+# consumes. [] when Compose has no schedules.
+pm_azure_schedules_json() {
+    local out_var="${1:?output variable required}"
+    local worker_service queue service task cron timezone recurrence name pm_schedules="[]"
+    if jq -e 'any(.[]?; .role == "scheduler" and ((.schedules // []) | length) > 0)' >/dev/null 2>&1 <<<"${PROJECT_SERVICES:-[]}"; then
+        pm_compose_queue_worker_service worker_service
+        [[ -n "$worker_service" ]] || die "Compose schedules need a queue-consuming worker" 2
+        queue="$(jq -r --arg worker "$worker_service" '.[] | select(.service == $worker) | .queue_consume' <<<"${PROJECT_SERVICES:-[]}")"
+        pm_compose_resource_key queue "$queue"
+        [[ -n "${AZURE_SERVICE_BUS_NAMESPACE:-}" ]] || die "Compose schedules need the Service Bus namespace (AZURE_SERVICE_BUS_NAMESPACE)" 2
+        while IFS=$'\t' read -r service task cron timezone; do
+            [[ -n "$service" && -n "$task" && -n "$cron" ]] || continue
+            pm_schedule_expression recurrence "$cron" "$timezone" || return 2
+            pm_azure_slug name "${STACK:?STACK required}-schedule-${task}"
+            pm_schedules="$(jq -c --arg name "${name:0:80}" --arg task "$task" --arg queue "$queue" --argjson recurrence "$recurrence" \
+                '. + [{name: $name, task: $task, queue: $queue, recurrence: $recurrence}]' <<<"$pm_schedules")"
+        done < <(jq -r '
+            .[]? | select(.role == "scheduler") | . as $service
+            | (.schedules // [])[]
+            | [$service.service, .name, .cron, ($service.schedule_timezone // "Etc/UTC")] | @tsv
+        ' <<<"${PROJECT_SERVICES:-[]}")
+    fi
+    printf -v "$out_var" '%s' "$pm_schedules"
+}
+
+# Removes the stack's Logic App schedules that Compose no longer has (found by their portmason-stack
+# tag), and the always-on scheduler Container App earlier deployments ran in their place.
+pm_azure_prune_schedules() {
+    local schedules_json="${1:?schedules JSON required}"
+    local existing service app
+    while IFS= read -r existing; do
+        [[ -n "$existing" ]] || continue
+        jq -e --arg name "$existing" 'any(.[]; .name == $name)' >/dev/null <<<"$schedules_json" && continue
+        pm_azure_cli resource delete --resource-group "$AZURE_RESOURCE_GROUP" \
+            --resource-type Microsoft.Logic/workflows --name "$existing" --only-show-errors >/dev/null
+        log INFO "removed a Logic App schedule Compose no longer has" "schedule=$existing"
+    done < <(pm_azure_cli resource list --resource-group "$AZURE_RESOURCE_GROUP" \
+        --resource-type Microsoft.Logic/workflows \
+        --query "[?tags.\"portmason-stack\"=='${STACK:?STACK required}'].name" -o tsv --only-show-errors)
+
+    while IFS= read -r service; do
+        [[ -n "$service" ]] || continue
+        resource_name app "$service"
+        pm_azure_cli resource show --resource-group "$AZURE_RESOURCE_GROUP" \
+            --resource-type Microsoft.App/containerApps --name "$app" --only-show-errors >/dev/null 2>&1 || continue
+        pm_azure_cli resource delete --resource-group "$AZURE_RESOURCE_GROUP" \
+            --resource-type Microsoft.App/containerApps --name "$app" --only-show-errors >/dev/null
+        log INFO "removed the scheduler Container App; Logic Apps run its schedules" "container_app=$app"
+    done < <(jq -r '.[]? | select(.role == "scheduler") | .service' <<<"${PROJECT_SERVICES:-[]}")
+}
+
+pm_azure_application_parameter_file() {
+    local out_var="${1:?output variable required}"
+    local services_json="${2:?services JSON required}"
+    local schedules_json="${3:-[]}"
+    local work_dir file
+
+    work_dir="${SCRIPT_DIR}/.portmason/azure"
+    mkdir --parents -- "$work_dir"
+    file="${work_dir}/application.parameters.sops.json"
+    rm -f -- "${work_dir}/application.parameters.json"
+
+    (
+    set -o pipefail
+    jq -n \
+        --arg containerEnvironmentId "${AZURE_CONTAINER_ENV_ID:?AZURE_CONTAINER_ENV_ID required}" \
+        --arg identityId "${AZURE_IDENTITY_ID:?AZURE_IDENTITY_ID required}" \
+        --arg acrLoginServer "${AZURE_ACR_LOGIN_SERVER:?AZURE_ACR_LOGIN_SERVER required}" \
+        --argjson services "$services_json" \
+        --argjson schedules "$schedules_json" \
+        --arg serviceBusNamespace "${AZURE_SERVICE_BUS_NAMESPACE:-}" \
+        --arg stack "${STACK:?STACK required}" \
+        --argjson jobReplicaTimeout "${AZURE_JOB_REPLICA_TIMEOUT_SECONDS:-1800}" \
+        --argjson jobReplicaRetryLimit "${AZURE_JOB_REPLICA_RETRY_LIMIT:-1}" \
+        --argjson jobParallelism "${AZURE_JOB_PARALLELISM:-1}" \
+        --argjson jobCompletionCount "${AZURE_JOB_COMPLETION_COUNT:-1}" \
+        '{
+          "$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+          contentVersion:"1.0.0.0",
+          parameters:{
+            containerEnvironmentId:{value:$containerEnvironmentId},
+            identityId:{value:$identityId},
+            acrLoginServer:{value:$acrLoginServer},
+            servicesConfig:{value:{items:$services}},
+            schedulesConfig:{value:{items:$schedules}},
+            serviceBusNamespace:{value:$serviceBusNamespace},
+            stack:{value:$stack},
+            jobReplicaTimeout:{value:$jobReplicaTimeout},
+            jobReplicaRetryLimit:{value:$jobReplicaRetryLimit},
+            jobParallelism:{value:$jobParallelism},
+            jobCompletionCount:{value:$jobCompletionCount}
+          }
+        }' | python3 "${PORTMASON_SHARE}/pm-secret.py" encrypt-file "$file" --format json
+    ) || die "Unable to write encrypted Azure application parameters" 2
+
+    printf -v "$out_var" '%s' "$file"
+}
+
+pm_azure_persist_application_outputs() {
+    local deployment_name="${1:?deployment name required}"
+    local output app_url
+
+    output="$(pm_azure_cli deployment group show \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --name "$deployment_name" \
+        --query properties.outputs \
+        -o json \
+        --only-show-errors)"
+    app_url="$(jq -r '[.applicationUrls.value[]? | select(. != "")][0] // empty' <<<"$output")"
+    if [[ -n "$app_url" ]]; then
+        env_init_set ALTERNATE_APP_URL "$app_url"
+        # With a custom domain bound (pm_azure_custom_domains_json), that domain is the app's
+        # address; Azure's default one stays the alternate (behind Cloudflare it refuses visitors).
+        if [[ -n "${AZURE_CUSTOM_DOMAIN_CERTIFICATE:-}" && -n "${AZURE_CUSTOM_DOMAIN:-${APP_HOST:-}}" ]]; then
+            env_init_set APP_URL "$(pm_public_uri_scheme)//${AZURE_CUSTOM_DOMAIN:-${APP_HOST}}"
+        else
+            env_init_set APP_URL "$app_url"
+        fi
+    fi
+}
+
+pm_deploy_runtime_platform() {
+    have docker || die "Missing required command: docker" 2
+    have jq || die "Missing required command: jq" 2
+    pm_azure_cli_require_account
+    pm_azure_defaults
+    pm_compose_load_model
+    [[ ${#PM_COMPOSE_CMD[@]} -gt 0 ]] || pm_compose_init_command
+    [[ "$(jq -r 'length' <<<"${PROJECT_SERVICES:-[]}")" -gt 0 ]] \
+        || die "Azure deployment discovered zero Compose services; refusing false-success deployment" 2
+
+    local bicep_root template parameter_file deployment_name
+    local login_server service role configured_image has_build source_image target_image
+    local models_json="" services_json schedules_json
+    pm_azure_bicep_root bicep_root
+    template="${bicep_root}/application.bicep"
+    [[ -r "$template" ]] || die "Azure application Bicep template is unavailable: $template" 2
+
+    pm_azure_acr_login_server login_server
+    pm_azure_cli acr login --name "$AZURE_ACR_NAME" --only-show-errors >/dev/null
+    log INFO "using Portmason SOPS runtime environment"
+
+    while IFS=$'\t' read -r service role configured_image has_build; do
+        [[ -n "$service" ]] || continue
+        compose_image_for_service source_image "$service" "$configured_image"
+        pm_azure_build_service_image "$service" "$has_build"
+        pm_azure_publish_service_image "$service" "$source_image" target_image
+        models_json+="$(pm_azure_service_model_json "$service" "$role" "$target_image")"$'\n'
+    done < <(pm_compose_deployable_services_tsv)
+    services_json="$(jq -s '.' <<<"$models_json")"
+
+    [[ "$(jq -r 'length' <<<"$services_json")" -gt 0 ]] \
+        || die "Azure deployment produced an empty application model" 2
+
+    pm_azure_schedules_json schedules_json
+    pm_azure_application_parameter_file parameter_file "$services_json" "$schedules_json"
+    pm_azure_deployment_name deployment_name application
+
+    log INFO "starting declarative Azure application deployment" \
+        "resource_group=$AZURE_RESOURCE_GROUP" \
+        "deployment=$deployment_name" \
+        "services=$(jq -r 'length' <<<"$services_json")" \
+        "schedules=$(jq -r 'length' <<<"$schedules_json")"
+
+    pm_azure_cli bicep build \
+        --file "$template" \
+        --only-show-errors >/dev/null
+
+    pm_azure_cli_encrypted deployment group validate \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --name "$deployment_name" \
+        --template-file "$template" \
+        --parameters "@pm-encrypted:$parameter_file" \
+        --only-show-errors >/dev/null
+
+    if pm_azure_bool_enabled "${AZURE_BICEP_WHAT_IF:-true}"; then
+        pm_azure_cli_encrypted deployment group what-if \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$deployment_name" \
+            --template-file "$template" \
+            --parameters "@pm-encrypted:$parameter_file" \
+            --result-format ResourceIdOnly \
+            --only-show-errors
+    fi
+
+    pm_azure_cli_encrypted deployment group create \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --name "$deployment_name" \
+        --template-file "$template" \
+        --parameters "@pm-encrypted:$parameter_file" \
+        --only-show-errors >/dev/null
+
+    pm_azure_persist_application_outputs "$deployment_name"
+    pm_azure_prune_schedules "$schedules_json"
+
+    log INFO "declarative Azure application deployment complete" \
+        "alternate_app_url=${ALTERNATE_APP_URL:-<not-applicable>}"
+}
+
+main() {
+    pm_deploy_runtime_platform "$@"
+}
+
+main "$@"

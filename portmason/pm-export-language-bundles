@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Export Portmason content/<locale> catalogs without network access or credentials."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+SAFE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]*$')
+TOKENS = re.compile(r'\{\{[^{}]+\}\}|\{[A-Za-z0-9_]+\}')
+
+def read_json(path):
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f'Duplicate JSON key in {path}: {key}')
+            result[key] = value
+        return result
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+
+def leaves(value, prefix=''):
+    if isinstance(value, dict):
+        result = {prefix + ':type': 'object'}
+        for key, child in value.items():
+            if not SAFE.fullmatch(key):
+                raise ValueError(f'Unsafe content key: {key}')
+            result.update(leaves(child, f'{prefix}.{key}' if prefix else key))
+        return result
+    if isinstance(value, list):
+        result = {prefix + ':type': 'array'}
+        for index, child in enumerate(value):
+            result.update(leaves(child, f'{prefix}[{index}]'))
+        return result
+    if isinstance(value, str) and value and not value.strip():
+        raise ValueError(f'Whitespace-only catalog value: {prefix}')
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return {prefix: value}
+    raise ValueError(f'Invalid catalog value: {prefix}')
+
+def collect(root, namespace=None):
+    content = root / 'content'
+    definitions = read_json(content / 'locales.json')
+    if not isinstance(definitions, list) or not definitions:
+        raise ValueError('Missing locale definitions')
+    locales, codes = set(), set()
+    for definition in definitions:
+        locale, code = definition['locale'], definition['translationCode']
+        if not SAFE.fullmatch(locale) or not SAFE.fullmatch(code):
+            raise ValueError('Unsafe locale or translation code')
+        if locale in locales or code in codes:
+            raise ValueError('Duplicate locale or translation code')
+        if definition['direction'] not in ['ltr', 'rtl']:
+            raise ValueError('Invalid locale direction')
+        locales.add(locale); codes.add(code)
+    if definitions[0]['locale'] != 'en-US':
+        raise ValueError('Expected en-US as the baseline locale')
+    if namespace and not SAFE.fullmatch(namespace):
+        raise ValueError('Unsafe namespace')
+    namespaces = [namespace] if namespace else sorted(p.stem for p in (content / 'en-US').glob('*.json'))
+    if not namespaces:
+        raise ValueError('No source catalogs')
+    baseline = {name: leaves(read_json(content / 'en-US' / f'{name}.json')) for name in namespaces}
+    exports = []
+    for definition in definitions:
+        locale = definition['locale']
+        directory = content / locale
+        if not namespace and sorted(p.stem for p in directory.glob('*.json')) != namespaces:
+            raise ValueError(f'{locale}: namespace mismatch')
+        for name in namespaces:
+            source = directory / f'{name}.json'
+            if source.is_symlink() or directory.is_symlink():
+                raise ValueError(f'Symlinked catalog not supported: {source}')
+            localized = leaves(read_json(source)); original = baseline[name]
+            if localized.keys() != original.keys():
+                raise ValueError(f'{locale}/{name}: missing or extra keys')
+            for key, value in localized.items():
+                if type(value) is not type(original[key]) or (key.endswith(':type') and value != original[key]):
+                    raise ValueError(f'{locale}/{name}: type mismatch at {key}')
+                if sorted(TOKENS.findall(str(value))) != sorted(TOKENS.findall(str(original[key]))):
+                    raise ValueError(f'{locale}/{name}: placeholder mismatch at {key}')
+            exports.append((f"{definition['translationCode']}-{name}.json", source.read_bytes(), locale, name))
+    return exports
+
+def atomic_write(path, data):
+    fd, temporary = tempfile.mkstemp(prefix='.language-export-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            os.fchmod(handle.fileno(), 0o644)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--project-root', type=Path, default=Path(os.environ.get('PROJECT_ROOT', '.')))
+    parser.add_argument('--namespace', help='Export one namespace; default: every namespace')
+    parser.add_argument('--output', type=Path, help='Default: content/translate')
+    parser.add_argument('--check', action='store_true', help='Validate without writing exports')
+    args = parser.parse_args()
+    root = args.project_root.resolve()
+    exports = collect(root, args.namespace)  # Validate the entire selection before any write.
+    if args.check:
+        print(f'Validated {len(exports)} language catalog(s)')
+        return
+    output = args.output or root / 'content/translate'
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = {'formatVersion': 1, 'files': []}
+    for filename, data, locale, namespace in exports:
+        atomic_write(output / filename, data)
+        manifest['files'].append({'path': filename, 'locale': locale, 'namespace': namespace,
+            'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+    atomic_write(output / 'manifest.json', (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode())
+    print(f'Exported {len(exports)} language catalog(s) to {output}')
+
+if __name__ == '__main__':
+    try: main()
+    except (ValueError, OSError, KeyError, TypeError) as error: raise SystemExit(str(error))

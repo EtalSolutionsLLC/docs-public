@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+begin_var_trace() {
+  # If already set, reuse same file; otherwise create one.
+  VAR_TRACE_START="${VAR_TRACE_START:-$(mktemp)}"
+  declare -p | sort > "$VAR_TRACE_START"
+}
+
+canon_slug_19() {
+  local raw="$1"
+  local slug
+  slug="$(printf '%s\n' "$raw" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed 's/[^a-z0-9-]/-/g' \
+    | sed 's/-\{2,\}/-/g' \
+    | sed 's/^-//; s/-$//')"
+  slug="${slug:0:19}"
+  if [[ ! "$slug" =~ ^[a-z] ]]; then
+    slug="p${slug}"
+  fi
+  printf '%s\n' "$slug"
+}
+
+end_var_trace() {
+  # If no trace was started, do nothing (avoid set -u death)
+  if [[ -z "${VAR_TRACE_START:-}" ]]; then
+    log "variable changes: (no var trace started)" >&2
+    return 0
+  fi
+
+  local end
+  end="$(mktemp)"
+  declare -p | sort > "$end"
+
+  log "variable changes:"
+  diff -u "$VAR_TRACE_START" "$end" || true
+
+  rm -f "$VAR_TRACE_START" "$end"
+  unset VAR_TRACE_START
+}
+
+is_env_dir() {
+  local deploy_env="${DEPLOY_ENV:-}"
+  local parent
+
+  parent="$(basename "$(dirname "$PWD")")"
+
+  # Empty DEPLOY_ENV and dev do not require deploy/ parent.
+  if [[ -z "$deploy_env" || "$deploy_env" == "dev" ]]; then
+    return 0
+  fi
+
+  # Anything else must run from deploy/<env>.
+  [[ "$parent" == "deploy" ]]
+}
+
+# Identifier validation (applies to both PROJECT_ID and DEPLOYMENT_ID)
+# - 6–30 chars
+# - starts with [a-z]
+# - only [a-z0-9-]
+# - ends with [a-z0-9]
+is_valid_project_identifier() {
+  local id="${1-}"
+  [[ ${#id} -ge 6 && ${#id} -le 30 ]] || return 1
+  [[ "$id" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]] || return 1
+  return 0
+}
+
+persist_kv() {
+    local key="${1:?env key required}"
+    local value="${2?env value required}"
+    local file="${3:-${ENV_FILE:-}}"
+    local router="${PORTMASON_SHARE:?PORTMASON_SHARE is required}/pm-secret.py"
+
+    if [[ -z "$file" || ! -f "$file" ]]; then
+        ok "Unable to find env file (file: '${file:-}')"
+        return 0
+    fi
+
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        error "invalid env key: $key" >&2
+        return 2
+    fi
+
+    local status=0
+    python3 "$router" sops status -- "$file" >/dev/null || status=$?
+
+    case "$status" in
+        0|1) ;;
+        *)
+            log "ERROR: unable to check encryption status: $file" >&2
+            return 2
+            ;;
+    esac
+
+    local plaintext
+    plaintext="$(python3 "$router" sops decrypt --stdout -- "$file")" || {
+        log "ERROR: unable to read env file: $file" >&2
+        return 2
+    }
+
+    local esc_value
+    esc_value="$(printf '%s' "$value" | sed 's/[\\&|]/\\&/g')" || return 2
+
+    if grep -q "^${key}=" <<<"$plaintext"; then
+        plaintext="$(
+            printf '%s\n' "$plaintext" |
+                sed -E "s|^${key}=.*$|${key}=${esc_value}|"
+        )" || return 2
+    else
+        plaintext="${plaintext:+${plaintext%$'\n'}$'\n'}${key}=${value}"
+    fi
+
+    # Stage beside the original so replacement stays on the same filesystem.
+    local output_tmp
+    output_tmp="$(mktemp -- "${file}.tmp.XXXXXX")" || {
+        log "ERROR: unable to create output temp file: $file" >&2
+        return 2
+    }
+
+    if [[ "$status" == 0 ]]; then
+        # Plaintext travels through stdin; only ciphertext reaches the temp file.
+        if ! printf '%s\n' "$plaintext" |
+            python3 "$router" encrypt-file "$output_tmp" --format dotenv; then
+            rm -f -- "$output_tmp"
+            log "ERROR: unable to encrypt updated env file: $file" >&2
+            return 2
+        fi
+    else
+        if ! printf '%s\n' "$plaintext" > "$output_tmp"; then
+            rm -f -- "$output_tmp"
+            log "ERROR: unable to write updated env file: $file" >&2
+            return 2
+        fi
+    fi
+    unset plaintext
+
+    if ! chmod --reference="$file" -- "$output_tmp"; then
+        rm -f -- "$output_tmp"
+        log "ERROR: unable to preserve env file permissions: $file" >&2
+        return 2
+    fi
+
+    if ! mv -f -- "$output_tmp" "$file"; then
+        rm -f -- "$output_tmp"
+        log "ERROR: unable to replace env file: $file" >&2
+        return 2
+    fi
+
+    if [[ "$status" == 0 ]]; then
+        log "Updated encrypted env file: $file"
+    else
+        log "Updated plaintext env file: $file"
+    fi
+    return 0
+}
+
+set-docker-env-file() {
+    log "ERROR: set-docker-env-file is retired; configure env_file in the repository-root docker-compose.yml." >&2
+    return 2
+}
+
+urldecode() {
+  local s="${1//+/ }"
+  printf '%b' "${s//%/\\x}"
+}
+
+# Every queue provider tries a failed task at most this many times before dead-lettering it (the
+# foundation's scheduled-tasks module uses the same limit).
+declare -g PM_QUEUE_MAX_ATTEMPTS=5
+
+# Whether a setting is switched on (1, true, yes, on).
+pm_bool_enabled() {
+  case "${1:-}" in 1|true|TRUE|True|yes|YES|Yes|on|ON|On) return 0 ;; *) return 1 ;; esac
+}
+
+# Lowercase letters, digits and single hyphens, for resource names.
+pm_slug() {
+  local out_var="${1:?output variable required}"
+  local pm_slugged
+  pm_slugged="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+|-+$//g')"
+  printf -v "$out_var" '%s' "$pm_slugged"
+}
+
+# Wrangler, Cloudflare's Workers CLI: the installed one, else WRANGLER_VERSION (default 4) through npx.
+pm_wrangler() {
+  if command -v wrangler >/dev/null 2>&1; then
+    wrangler "$@"
+  else
+    npx --yes "wrangler@${WRANGLER_VERSION:-4}" "$@"
+  fi
+}
+
+# The Cloudflare account a token works in: CLOUDFLARE_ACCOUNT_ID when set, else the one account the
+# token can see (Wrangler can't find it itself with an account API token). Empty when it can't tell.
+pm_cloudflare_account_id() {
+  local out_var="${1:?output variable required}"
+  local token="${2:?Cloudflare API token required}"
+  local pm_account="${CLOUDFLARE_ACCOUNT_ID:-}"
+  if [[ -z "$pm_account" ]]; then
+    pm_account="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+      | curl --silent --show-error --fail --config - "https://api.cloudflare.com/client/v4/accounts?per_page=2" \
+      | jq -r 'if (.result | length) == 1 then .result[0].id else empty end')" || pm_account=""
+  fi
+  printf -v "$out_var" '%s' "$pm_account"
+}

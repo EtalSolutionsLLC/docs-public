@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Sourced by both PostgreSQL deployment entry points after legacy definitions.
+pm_postgres_apply_migrations() {
+    local migration_dir="${DB_MIGRATIONS_DIR:-${SCRIPT_DIR}/db/migrations}"
+    if [[ ! -f "$migration_dir/portmason.json" ]]; then
+        pm_postgres_apply_legacy_migrations
+        return
+    fi
+    local plan_file result=0
+    plan_file="$(mktemp)" || return
+    # Fully validate before contacting the database. The temporary file also
+    # freezes the exact bytes hashed, avoiding changes between hashing and SQL.
+    if ! python3 "${PORTMASON_SHARE}/pm-postgres-migration-plan.py" \
+        --directory "$migration_dir" --share "$PORTMASON_SHARE" >"$plan_file"; then
+        rm -f -- "$plan_file"
+        return 2
+    fi
+    log INFO "applying namespaced migration plan" "directory=$migration_dir"
+    db_rt --single-transaction --set=ON_ERROR_STOP=1 --file=- <"$plan_file" || result=$?
+    rm -f -- "$plan_file"
+    ((result == 0)) || return "$result"
+    log INFO "namespaced migration phase complete" "directory=$migration_dir"
+}

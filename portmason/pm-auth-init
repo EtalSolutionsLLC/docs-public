@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+python3 - "${PORTMASON_SHARE}" <<'PY'
+import importlib.util, os, pathlib, re, secrets, sys
+shared = pathlib.Path(sys.argv[1])
+key = 'AUTHENTICATOR_ENCRYPTION_KEY'
+value = os.environ.get(key, '')
+if re.fullmatch(r'[a-fA-F0-9]{64}', value):
+    print('Authenticator encryption key is already provisioned.', file=sys.stderr)
+    raise SystemExit(0)
+if value:
+    raise SystemExit('Existing authenticator encryption key is invalid; it was not replaced.')
+if os.environ.get('NODE_ENV') == 'production':
+    raise SystemExit('Provision AUTHENTICATOR_ENCRYPTION_KEY through platform-managed secrets before startup.')
+env_file = pathlib.Path('.env')
+if not env_file.is_file():
+    raise SystemExit('Run from the project root containing the canonical encrypted .env.')
+sys.path.insert(0, str(shared))
+spec = importlib.util.spec_from_file_location('pm_secret_auth_init', shared / 'pm-secret.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+if not module.sops_is_encrypted(str(env_file)):
+    raise SystemExit('The canonical .env must remain encrypted; no files were changed.')
+plaintext = module.sops_decrypt_file(str(env_file))
+if key in plaintext:
+    raise SystemExit('An authenticator key or binding already exists but is unresolved; it was not replaced.')
+backup = env_file.with_name('.env.auth-init.bak')
+if not backup.exists(): module.atomic_write(backup, env_file.read_bytes())
+module.encrypt_file(str(env_file), plaintext.rstrip() + '\n' + key + '=' + secrets.token_hex(32) + '\n')
+print('Added the authenticator key to the whole encrypted .env. No secret was printed.', file=sys.stderr)
+PY

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# pm-combine-articles [root] [filename] [output]
+# Joins every full-article.md under root (default: .) into output (default: combined-articles.md),
+# in path order, with each file's folder path as the divider. Skips .git and node_modules.
+set -euo pipefail
+filename="${1:-full-article.md}"
+out="${2:-combined-articles.md}"
+root="${3:-.}"
+: > "$out"
+count=0
+while IFS= read -r -d '' file; do
+  dir="$(dirname "${file#"$root"/}")"
+  [ "$count" -gt 0 ] && printf '\n\n' >> "$out"
+  printf -- '---\n\n# %s\n\n' "$dir" >> "$out"
+  cat "$file" >> "$out"
+  count=$((count + 1))
+done < <(find "$root" \( -name .git -o -name node_modules \) -prune -o -type f -name "$filename" -print0 | sort -z)
+echo "Combined $count file(s) named '$filename' into $out"

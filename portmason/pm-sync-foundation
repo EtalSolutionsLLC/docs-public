@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${PORTMASON_SHARE:="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)"}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+# Keeps a Node app on the shared foundation version in this Portmason checkout. pm-setup runs it
+# from the project root before the image is built; it can also be run by hand from there.
+#
+# When the project depends on @solutionsetal.com/multisaas-foundation from npm and its lock file
+# names an older version than foundations/multisaas/node/package.json:
+#   1. publishes that version with pm-publish-foundation, unless npm already has it
+#   2. waits until npm serves it
+#   3. installs it, updating package.json and package-lock.json
+#
+# Only the repository root is updated; deploy/<env> copies come from the root as usual.
+# Settings: PM_FOUNDATION_WAIT_SECONDS   how long to wait for npm to serve a new version (default 600)
+
+FOUNDATION_PACKAGE='@solutionsetal.com/multisaas-foundation'
+FOUNDATION_REGISTRY='https://registry.npmjs.org'
+
+# Prints the dependency spec in ./package.json, or nothing when there isn't one.
+foundation_dependency() {
+    [[ -f package.json ]] || return 0
+    node -e '
+        const pkg = require(process.argv[1]);
+        const spec = (pkg.dependencies || {})[process.argv[2]] || (pkg.devDependencies || {})[process.argv[2]];
+        if (spec) console.log(spec);
+    ' "$PWD/package.json" "$FOUNDATION_PACKAGE"
+}
+
+# Prints the version ./package-lock.json pins, or nothing.
+locked_version() {
+    [[ -f package-lock.json ]] || return 0
+    node -e '
+        const lock = require(process.argv[1]);
+        const entry = (lock.packages || {})["node_modules/" + process.argv[2]];
+        if (entry && entry.version) console.log(entry.version);
+    ' "$PWD/package-lock.json" "$FOUNDATION_PACKAGE"
+}
+
+source_version() {
+    node -p 'require(process.argv[1]).version' "${PORTMASON_SHARE}/foundations/multisaas/node/package.json"
+}
+
+# Exit status 0 when version $1 sorts after version $2.
+version_newer() {
+    node -e '
+        const parts = v => v.split(/[.-]/).map(n => Number.parseInt(n, 10) || 0);
+        const [a, b] = [parts(process.argv[1]), parts(process.argv[2])];
+        for (let i = 0; i < 3; i++) if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
+        process.exit(1);
+    ' "$1" "$2"
+}
+
+# Asks the registry itself, never npm's cache.
+is_published() {
+    curl -fsS --max-time 15 "${FOUNDATION_REGISTRY}/${FOUNDATION_PACKAGE/\//%2f}" 2>/dev/null \
+        | node -e '
+            let text = ""; process.stdin.on("data", d => text += d).on("end", () => {
+                try { process.exit(JSON.parse(text).versions?.[process.argv[1]] ? 0 : 1); } catch { process.exit(1); }
+            });' "$1"
+}
+
+wait_until_published() {
+    local version="$1" waited=0 limit="${PM_FOUNDATION_WAIT_SECONDS:-600}"
+    until is_published "$version"; do
+        (( waited < limit )) || die "npm has not served ${FOUNDATION_PACKAGE}@${version} after ${limit}s; run pm-setup again shortly" 2
+        log INFO "waiting for npm to serve the new foundation" "version=$version" "waited=${waited}s"
+        sleep 15
+        waited=$(( waited + 15 ))
+    done
+}
+
+main() {
+    local spec locked wanted root
+    spec="$(foundation_dependency)"
+    if [[ -z "$spec" ]]; then
+        log INFO "pm-sync-foundation: project does not use the shared foundation; nothing to do"
+        return 0
+    fi
+    if [[ "$spec" == file:* || "$spec" == *.tgz ]]; then
+        log INFO "pm-sync-foundation: project uses a vendored foundation; leaving it alone" "spec=$spec"
+        return 0
+    fi
+
+    wanted="$(source_version)"
+    locked="$(locked_version)"
+    if [[ "$locked" == "$wanted" ]]; then
+        log INFO "pm-sync-foundation: foundation is current" "version=$wanted"
+        return 0
+    fi
+    if [[ -n "$locked" ]] && version_newer "$locked" "$wanted"; then
+        log WARN "pm-sync-foundation: project is on a newer foundation than this Portmason checkout" "locked=$locked" "portmason=$wanted"
+        return 0
+    fi
+
+    root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "$root" && "$(cd -- "$root" && pwd -P)" != "$(pwd -P)" ]]; then
+        log WARN "pm-sync-foundation: foundation is behind; run pm-setup from the repository root to update it" "locked=${locked:-none}" "portmason=$wanted"
+        return 0
+    fi
+
+    if is_published "$wanted"; then
+        log INFO "pm-sync-foundation: npm already has the foundation" "version=$wanted"
+    else
+        log INFO "pm-sync-foundation: publishing the foundation" "version=$wanted"
+        "${PORTMASON_SHARE}/pm-publish-foundation" || die "Could not publish ${FOUNDATION_PACKAGE}@${wanted}; check npm login" 2
+        wait_until_published "$wanted"
+    fi
+
+    log INFO "pm-sync-foundation: updating the project's foundation" "from=${locked:-none}" "to=$wanted"
+    npm install --package-lock=true --prefer-online --no-audit --no-fund "${FOUNDATION_PACKAGE}@${wanted}" \
+        || die "Could not install ${FOUNDATION_PACKAGE}@${wanted}" 2
+    log INFO "pm-sync-foundation: foundation updated; commit package.json and package-lock.json" "version=$wanted"
+}
+
+main "$@"

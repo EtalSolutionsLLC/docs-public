@@ -1,0 +1,44 @@
+{
+  "name": "@solutionsetal.com/multisaas-foundation",
+  "version": "0.19.0",
+  "type": "module",
+  "description": "Shared account, session, workspace and tenant database foundation.",
+  "homepage": "https://solutionsetal.com",
+  "license": "UNLICENSED",
+  "exports": {
+    ".": "./src/server.js",
+    "./database": "./src/database.js",
+    "./mail": "./src/mail.js",
+    "./logger": "./src/logger.js",
+    "./failure-events": "./src/failure-events.js",
+    "./scheduled-tasks": "./src/scheduled-tasks.js",
+    "./origin-guard": "./src/origin-guard.js",
+    "./payments": "./src/payments.js",
+    "./corp-services": "./src/corp-services.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "13.3.2",
+    "amqplib": "0.10.9",
+    "bcryptjs": "2.4.3"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.10",
+    "vitest": "5.0.5"
+  },
+  "files": [
+    "src/",
+    "public/",
+    "sql/",
+    "auth-suite.json",
+    "README.md"
+  ]
+}

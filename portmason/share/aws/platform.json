@@ -1,0 +1,159 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Portmason AWS platform for a stack: the scheduled-task queue (SQS) with its dead-letter queue, and what EventBridge Scheduler needs to publish tasks to it. Workers pull with a short lease (the visibility timeout) that they renew while a task runs.",
+  "Parameters": {
+    "QueueName": {
+      "Type": "String",
+      "Description": "The task queue's name (the dead-letter queue is <name>-dead-letter)."
+    },
+    "ScheduleGroupName": {
+      "Type": "String",
+      "Description": "The EventBridge Scheduler group holding the stack's schedules."
+    },
+    "LeaseSeconds": {
+      "Type": "Number",
+      "Default": 60,
+      "MinValue": 10,
+      "MaxValue": 43200,
+      "Description": "The short lease: how long a pulled task stays hidden from other workers unless renewed."
+    },
+    "MaxAttempts": {
+      "Type": "Number",
+      "Default": 5,
+      "MinValue": 1,
+      "MaxValue": 1000,
+      "Description": "Deliveries before a task moves to the dead-letter queue (the same limit as every other queue provider)."
+    }
+  },
+  "Resources": {
+    "DeadLetterQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": {
+          "Fn::Sub": "${QueueName}-dead-letter"
+        },
+        "MessageRetentionPeriod": 1209600,
+        "SqsManagedSseEnabled": true
+      }
+    },
+    "TaskQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": {
+          "Ref": "QueueName"
+        },
+        "VisibilityTimeout": {
+          "Ref": "LeaseSeconds"
+        },
+        "ReceiveMessageWaitTimeSeconds": 20,
+        "MessageRetentionPeriod": 345600,
+        "SqsManagedSseEnabled": true,
+        "RedrivePolicy": {
+          "deadLetterTargetArn": {
+            "Fn::GetAtt": [
+              "DeadLetterQueue",
+              "Arn"
+            ]
+          },
+          "maxReceiveCount": {
+            "Ref": "MaxAttempts"
+          }
+        }
+      }
+    },
+    "SchedulerRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "Description": "Lets EventBridge Scheduler publish this stack's scheduled tasks to its queue, and nothing else.",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "scheduler.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "publish-scheduled-tasks",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "sqs:SendMessage",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "TaskQueue",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "ScheduleGroup": {
+      "Type": "AWS::Scheduler::ScheduleGroup",
+      "Properties": {
+        "Name": {
+          "Ref": "ScheduleGroupName"
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "QueueUrl": {
+      "Value": {
+        "Ref": "TaskQueue"
+      }
+    },
+    "QueueArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "TaskQueue",
+          "Arn"
+        ]
+      }
+    },
+    "DeadLetterQueueArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "DeadLetterQueue",
+          "Arn"
+        ]
+      }
+    },
+    "SchedulerRoleArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "SchedulerRole",
+          "Arn"
+        ]
+      }
+    },
+    "ScheduleGroupName": {
+      "Value": {
+        "Ref": "ScheduleGroup"
+      }
+    },
+    "LeaseSeconds": {
+      "Value": {
+        "Ref": "LeaseSeconds"
+      }
+    }
+  }
+}

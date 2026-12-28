@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+# The provision step for the AWS adapter (ADAPTER_CODE=aws), run by pm-setup. So far it provisions
+# the scheduled-task queue: when the Compose model has a worker that consumes a queue, the platform
+# stack (share/aws/platform.json) gives the stack an SQS task queue with a short lease (the
+# visibility timeout workers renew while a task runs), a dead-letter queue after
+# PM_QUEUE_MAX_ATTEMPTS deliveries, an EventBridge Scheduler group and the role Scheduler uses to
+# publish to the queue. Its outputs are recorded for pm-deploy-aws and the worker's settings.
+
+pm_persist_platform_outputs() {
+    local outputs
+    pm_stack_outputs outputs "$AWS_PLATFORM_STACK"
+    env_init_set AWS_QUEUE_URL "$(jq -r '.QueueUrl // empty' <<<"$outputs")"
+    env_init_set AWS_QUEUE_ARN "$(jq -r '.QueueArn // empty' <<<"$outputs")"
+    env_init_set AWS_DEAD_LETTER_QUEUE_ARN "$(jq -r '.DeadLetterQueueArn // empty' <<<"$outputs")"
+    env_init_set AWS_SCHEDULER_ROLE_ARN "$(jq -r '.SchedulerRoleArn // empty' <<<"$outputs")"
+    env_init_set AWS_SCHEDULE_GROUP "$(jq -r '.ScheduleGroupName // empty' <<<"$outputs")"
+    [[ -n "$AWS_QUEUE_URL" && -n "$AWS_QUEUE_ARN" && -n "$AWS_SCHEDULER_ROLE_ARN" ]] \
+        || die "AWS platform stack $AWS_PLATFORM_STACK returned incomplete outputs" 2
+}
+
+pm_provision_runtime_platform() {
+    have jq || die "Missing required command: jq" 2
+    pm_platform_defaults
+    pm_compose_load_model
+
+    local worker queue_name template
+    pm_compose_queue_worker_service worker
+    if [[ -z "$worker" ]]; then
+        log INFO "AWS platform provisioning skipped; no Compose worker consumes a queue" "stack=${STACK:-}"
+        return 0
+    fi
+    resource_name queue_name "$worker"
+    template="${PORTMASON_SHARE}/share/aws/platform.json"
+    [[ -r "$template" ]] || die "AWS platform template is unavailable: $template" 2
+
+    log INFO "starting declarative AWS platform provisioning" \
+        "stack=$AWS_PLATFORM_STACK" "region=$AWS_REGION" "queue=$queue_name" "lease_seconds=$AWS_QUEUE_LEASE_SECONDS"
+    pm_cloud_cli cloudformation validate-template --template-body "file://${template}" >/dev/null
+    pm_deploy_stack "$AWS_PLATFORM_STACK" "$template" \
+        "QueueName=${queue_name}" \
+        "ScheduleGroupName=${AWS_SCHEDULE_GROUP}" \
+        "LeaseSeconds=${AWS_QUEUE_LEASE_SECONDS}" \
+        "MaxAttempts=${PM_QUEUE_MAX_ATTEMPTS}"
+    pm_persist_platform_outputs
+
+    log INFO "declarative AWS platform provisioning complete" \
+        "queue_url=$AWS_QUEUE_URL" "dead_letter=$AWS_DEAD_LETTER_QUEUE_ARN" "schedule_group=$AWS_SCHEDULE_GROUP"
+}
+
+main() {
+    pm_provision_runtime_platform "$@"
+}
+
+main "$@"

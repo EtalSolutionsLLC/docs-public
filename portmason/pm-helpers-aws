@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${PORTMASON_SHARE:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-${0:-}}")" && pwd -P)}"
+. "${PORTMASON_SHARE}/pm-helpers" "$@"
+
+# AWS adapter helpers (RUNTIME_ADAPTER_CODE=<runtime>-aws, ADAPTER_CODE=aws). For now the adapter
+# covers the scheduled-task queue only: an SQS queue with a dead-letter queue and a short lease
+# (pm-provision-aws), and EventBridge Scheduler schedules that publish the Compose scheduler's
+# SCHEDULE_* tasks to it (pm-deploy-aws). Both are declarative CloudFormation stacks, previewed as a
+# change set before they're applied (AWS_CFN_PREVIEW, default true), like Azure's what-if.
+#
+# Function names are provider-neutral: pm-helpers loads this file for ADAPTER_CODE=aws, so callers
+# use pm_cloud_cli, pm_platform_defaults, pm_schedule_expression, ... whatever the cloud.
+#
+# Settings: AWS_REGION (or PLATFORM_REGION, REGION, AWS_DEFAULT_REGION), AWS_PROFILE (optional),
+# AWS_QUEUE_LEASE_SECONDS (default 60), AWS_CFN_PREVIEW.
+
+pm_adapter_requires_compose() {
+    return 0
+}
+
+pm_cloud_cli() {
+    have aws || die "Missing required command: aws (AWS CLI v2)" 2
+    local -a args=(--region "${AWS_REGION:?AWS_REGION required}" --output json)
+    [[ -n "${AWS_PROFILE:-}" ]] && args+=(--profile "$AWS_PROFILE")
+    aws "${args[@]}" "$@"
+}
+
+# <stack>-<service>, within SQS and Scheduler name limits.
+resource_name() {
+    local out_var="${1:?output variable required}"
+    local service="${2:?service required}"
+    local value=""
+    pm_compose_resource_key service "$service"
+    pm_slug value "${STACK:?STACK required}-${service}"
+    [[ "$value" =~ ^[a-z] ]] || value="p-${value}"
+    printf -v "$out_var" '%s' "${value:0:64}"
+}
+
+pm_platform_defaults() {
+    local slug
+    pm_slug slug "${STACK:-${APP_SLUG:-portmason}}"
+    [[ -n "$slug" ]] || slug="portmason"
+    env_init_set AWS_REGION "${AWS_REGION:-${PLATFORM_REGION:-${REGION:-${AWS_DEFAULT_REGION:-us-west-2}}}}"
+    env_init_set PLATFORM_REGION "${PLATFORM_REGION:-$AWS_REGION}"
+    env_init_set AWS_PLATFORM_STACK "${AWS_PLATFORM_STACK:-${slug}-platform}"
+    env_init_set AWS_SCHEDULES_STACK "${AWS_SCHEDULES_STACK:-${slug}-schedules}"
+    env_init_set AWS_SCHEDULE_GROUP "${AWS_SCHEDULE_GROUP:-${slug}}"
+    env_init_set AWS_QUEUE_LEASE_SECONDS "${AWS_QUEUE_LEASE_SECONDS:-60}"
+}
+
+# A five-field cron (as in SCHEDULE_<NAME>="<cron>|<command>") as an EventBridge Scheduler
+# expression: cron(minutes hours day-of-month month day-of-week year). EventBridge numbers weekdays
+# 1-7 from Sunday (here written as names), needs "?" in one of the two day fields, and can't
+# restrict both; steps on "*" start from the field's first value.
+pm_schedule_expression() {
+    local out_var="${1:?output variable required}"
+    local pm_expression
+    pm_expression="$(python3 - "${2:?cron required}" <<'PY'
+import sys
+spec = sys.argv[1].strip()
+macros = {'@hourly': '0 * * * *', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@weekly': '0 0 * * 0',
+          '@monthly': '0 0 1 * *', '@yearly': '0 0 1 1 *', '@annually': '0 0 1 1 *'}
+spec = macros.get(spec, spec)
+fields = spec.split()
+if len(fields) != 5:
+    sys.exit(f'not a five-field cron: {sys.argv[1]!r}')
+minute, hour, dom, month, dow = fields
+def steps(field, first):
+    return ','.join(f'{first}/{part[2:]}' if part.startswith('*/') else part for part in field.split(','))
+minute, hour, dom, month = steps(minute, 0), steps(hour, 0), steps(dom, 1), steps(month, 1)
+names = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']
+def day(token):
+    return names[int(token)] if token.isdigit() and int(token) <= 7 else token.upper()
+if dow != '*':
+    if '/' in dow:
+        sys.exit(f'steps in the day-of-week field are not supported on EventBridge: {sys.argv[1]!r}')
+    dow = ','.join('-'.join(day(t) for t in part.split('-')) for part in dow.split(','))
+if dom != '*' and dow != '*':
+    sys.exit(f'EventBridge cannot restrict both day of month and day of week: {sys.argv[1]!r}')
+if dow == '*':
+    dow = '?'
+else:
+    dom = '?'
+print(f'cron({minute} {hour} {dom} {month} {dow} *)')
+PY
+)" || { die "Cannot express this schedule on EventBridge Scheduler: ${2}" 2; return 2; }
+    printf -v "$out_var" '%s' "$pm_expression"
+}
+
+# The schedules stack: one EventBridge schedule per Compose scheduler entry, each sending
+# { kind: "scheduled", task } to the task queue (the same message as every other platform).
+# Prints the CloudFormation template.
+pm_schedules_template() {
+    local queue_arn="${1:?queue ARN required}"
+    local role_arn="${2:?scheduler role ARN required}"
+    local group="${3:?schedule group required}"
+    local service task cron timezone expression name entries="[]"
+    while IFS=$'\t' read -r service task cron timezone; do
+        [[ -n "$service" && -n "$task" && -n "$cron" ]] || continue
+        pm_schedule_expression expression "$cron" || return 2
+        pm_slug name "${service}-${task}"
+        entries="$(jq -c --arg name "${name:0:64}" --arg task "$task" --arg expression "$expression" \
+            --arg timezone "${timezone:-Etc/UTC}" '. + [{name: $name, task: $task, expression: $expression, timezone: $timezone}]' <<<"$entries")"
+    done < <(jq -r '
+        .[]? | select(.role == "scheduler") | . as $service
+        | (.schedules // [])[]
+        | [$service.service, .name, .cron, ($service.schedule_timezone // "Etc/UTC")] | @tsv
+    ' <<<"${PROJECT_SERVICES:-[]}")
+
+    jq -n --argjson entries "$entries" --arg queue "$queue_arn" --arg role "$role_arn" --arg group "$group" '{
+        AWSTemplateFormatVersion: "2010-09-09",
+        Description: "Portmason scheduled tasks: EventBridge Scheduler publishing each Compose SCHEDULE_* task to the stack task queue.",
+        Resources: ($entries | map({
+            key: ("Schedule" + (.name | gsub("[^A-Za-z0-9]"; "")) + (.name | @base64 | gsub("[^A-Za-z0-9]"; "") | .[0:6])),
+            value: {
+                Type: "AWS::Scheduler::Schedule",
+                Properties: {
+                    Name: .name,
+                    GroupName: $group,
+                    Description: ("Publishes the " + .task + " task"),
+                    ScheduleExpression: .expression,
+                    ScheduleExpressionTimezone: .timezone,
+                    FlexibleTimeWindow: { Mode: "OFF" },
+                    State: "ENABLED",
+                    Target: {
+                        Arn: $queue,
+                        RoleArn: $role,
+                        Input: ({ kind: "scheduled", task: .task } | tojson),
+                        RetryPolicy: { MaximumRetryAttempts: 3, MaximumEventAgeInSeconds: 3600 }
+                    }
+                }
+            }
+        }) | from_entries),
+        Outputs: { Schedules: { Value: ($entries | map(.name) | join(",") | if . == "" then "none" else . end) } }
+    }'
+}
+
+# Applies a CloudFormation stack as a change set: prepares it, logs what it will change (the
+# preview, like Azure's what-if; AWS_CFN_PREVIEW=false skips the log), then executes that same change
+# set and waits for it. Parameters are Key=Value pairs.
+pm_deploy_stack() {
+    local stack="${1:?stack name required}"
+    local template="${2:?template file required}"
+    shift 2
+    local -a overrides=()
+    (($# > 0)) && overrides=(--parameter-overrides "$@")
+    local output change_set changes status
+    if ! output="$(pm_cloud_cli cloudformation deploy --stack-name "$stack" --template-file "$template" \
+        --capabilities CAPABILITY_IAM --no-execute-changeset "${overrides[@]}" 2>&1)"; then
+        if grep -q "No changes to deploy" <<<"$output"; then
+            log INFO "AWS stack already up to date" "stack=$stack"
+            return 0
+        fi
+        die "Preparing the AWS change set for $stack failed: $output" 2
+        return 2
+    fi
+    change_set="$(pm_cloud_cli cloudformation list-change-sets --stack-name "$stack" \
+        --query 'sort_by(Summaries[?ExecutionStatus==`AVAILABLE`], &CreationTime)[-1].ChangeSetId' | jq -r '. // empty')"
+    [[ -n "$change_set" ]] || { die "No AWS change set to execute for $stack" 2; return 2; }
+    if pm_bool_enabled "${AWS_CFN_PREVIEW:-true}"; then
+        changes="$(pm_cloud_cli cloudformation describe-change-set --change-set-name "$change_set" \
+            --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType]' | jq -r '.[] | @tsv')"
+        log INFO "AWS change set prepared" "stack=$stack"
+        while IFS=$'\t' read -r action logical type; do
+            [[ -n "$action" ]] && log INFO "  ${action} ${logical} (${type})"
+        done <<<"$changes"
+    fi
+    status="$(pm_cloud_cli cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].StackStatus' | jq -r .)"
+    pm_cloud_cli cloudformation execute-change-set --change-set-name "$change_set" >/dev/null
+    if [[ "$status" == "REVIEW_IN_PROGRESS" ]]; then
+        pm_cloud_cli cloudformation wait stack-create-complete --stack-name "$stack"
+    else
+        pm_cloud_cli cloudformation wait stack-update-complete --stack-name "$stack"
+    fi
+    log INFO "AWS stack deployed" "stack=$stack"
+}
+
+# A stack's outputs as { name: value }.
+pm_stack_outputs() {
+    local out_var="${1:?output variable required}"
+    local stack="${2:?stack name required}"
+    local pm_outputs
+    pm_outputs="$(pm_cloud_cli cloudformation describe-stacks --stack-name "$stack" \
+        --query 'Stacks[0].Outputs' | jq -c 'map({(.OutputKey): .OutputValue}) | add // {}')" \
+        || { die "Unable to read the outputs of AWS stack $stack" 2; return 2; }
+    printf -v "$out_var" '%s' "$pm_outputs"
+}
+
+# Use recorded provision outputs; bootstrap must never provision or guess a queue URL.
+ensure_queue_vars() {
+    # The bootstrap passes "queue" to mean this deployment's queue-consuming worker.
+    local service="${1:-queue}" worker queue
+    pm_compose_load_model || return
+    pm_compose_queue_worker_service worker
+    [[ -n "$worker" ]] || return 0
+    [[ "$service" != queue ]] || service="$worker"
+    queue="$(jq -r --arg service "$service" '
+      .[] | select(.service == $service)
+      | if (.queue_consume // "") != "" then .queue_consume
+        else .queue_publish // empty end' <<<"${PROJECT_SERVICES:-[]}")"
+    [[ -n "$queue" ]] || return 0
+    pm_platform_defaults
+    env_init_set PM_QUEUE_PROVIDER sqs
+    env_init_set PM_QUEUE_URL "${AWS_QUEUE_URL:-}"
+    env_init_set PM_QUEUE_REGION "$AWS_REGION"
+    env_init_set PM_QUEUE_LEASE_SECONDS "$AWS_QUEUE_LEASE_SECONDS"
+}
